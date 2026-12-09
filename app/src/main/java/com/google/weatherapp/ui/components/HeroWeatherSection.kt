@@ -30,6 +30,8 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import com.google.weatherapp.data.local.OfflineForecastProjector
 import com.google.weatherapp.data.model.BentoTelemetry
 import com.google.weatherapp.data.model.HeroWeather
 import com.google.weatherapp.data.model.HourlyItem
@@ -54,6 +56,7 @@ fun HeroWeatherSection(
     alert: SevereAlertInfo? = null,
     locationTimezone: String? = null,
     isCurrentGps: Boolean = true,
+    isOfflineData: Boolean = false,
     pageCount: Int = 1,
     activePageIndex: Int = 0,
     onSelectPageIndex: ((Int) -> Unit)? = null,
@@ -128,7 +131,9 @@ fun HeroWeatherSection(
                     text = hero.locationName.uppercase(),
                     style = MaterialTheme.typography.labelLarge,
                     color = SkyTextPrimary,
-                    maxLines = 1
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
                 )
                 if (onLocationClick != null) {
                     Icon(
@@ -315,7 +320,7 @@ fun HeroWeatherSection(
 
             Spacer(modifier = Modifier.height(SpacingTokens.Small))
 
-            // 5. Subtle Ensemble Source & Freshness Whisper
+            // 5. Subtle Ensemble Source & Freshness / Offline Whisper
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(SpacingTokens.Small)
@@ -324,12 +329,15 @@ fun HeroWeatherSection(
                     modifier = Modifier
                         .size(IconSizeTokens.StatusDot)
                         .clip(CircleShape)
-                        .background(TempBarMildColor.copy(alpha = 0.85f))
+                        .background(
+                            if (isOfflineData) SunCoreGold.copy(alpha = 0.92f)
+                            else TempBarMildColor.copy(alpha = 0.85f)
+                        )
                 )
                 Text(
-                    text = hero.modelSourcesLabel,
+                    text = if (isOfflineData) "Offline Forecast" else hero.modelSourcesLabel,
                     style = MaterialTheme.typography.labelSmall,
-                    color = SkyTextMuted
+                    color = if (isOfflineData) SunCoreGold else SkyTextMuted
                 )
                 if (hero.lastUpdatedEpochMs > 0L) {
                     var currentTimeMs by remember(hero.lastUpdatedEpochMs) {
@@ -341,19 +349,15 @@ fun HeroWeatherSection(
                             currentTimeMs = System.currentTimeMillis()
                         }
                     }
-                    val minutesAgo = ((currentTimeMs - hero.lastUpdatedEpochMs) / 60000L).coerceAtLeast(0)
-                    val updateLabel = when {
-                        minutesAgo < 1 -> "Just now"
-                        minutesAgo < 60 -> "${minutesAgo}m ago"
-                        else -> "${minutesAgo / 60}h ago"
-                    }
+                    val ageText = OfflineForecastProjector.formatOfflineAgeLabel(hero.lastUpdatedEpochMs, currentTimeMs)
+                    val prefix = if (isOfflineData) "Saved" else "Updated"
                     Text(
                         text = "·",
                         style = MaterialTheme.typography.labelSmall,
                         color = SkyTextMuted
                     )
                     Text(
-                        text = "Updated $updateLabel",
+                        text = "$prefix $ageText",
                         style = MaterialTheme.typography.labelSmall,
                         color = SkyTextMuted
                     )
@@ -361,8 +365,8 @@ fun HeroWeatherSection(
             }
 
             // 6. Editorial Pull-Quote "Weather Story" Luminous Glass Card
-            val storyKey = remember(hero.locationName, hero.tempDegrees, hero.conditionText, hero.isDaytime, alert?.title, nowcast?.summaryText) {
-                "${hero.locationName}_${hero.tempDegrees}_${hero.conditionText}_${hero.isDaytime}_${alert?.title.orEmpty()}_${nowcast?.summaryText.orEmpty()}"
+            val storyKey = remember(hero.locationName, hero.tempDegrees, hero.conditionText, hero.isDaytime, alert?.title, nowcast?.summaryText, isOfflineData) {
+                "${hero.locationName}_${hero.tempDegrees}_${hero.conditionText}_${hero.isDaytime}_${alert?.title.orEmpty()}_${nowcast?.summaryText.orEmpty()}_$isOfflineData"
             }
             var weatherStory by remember(storyKey) {
                 mutableStateOf<String?>(hero.weatherStory)
@@ -376,7 +380,8 @@ fun HeroWeatherSection(
                         hero = hero,
                         telemetry = telemetry,
                         alert = alert,
-                        nowcast = nowcast
+                        nowcast = nowcast,
+                        isOffline = isOfflineData
                     )
                 }
             }

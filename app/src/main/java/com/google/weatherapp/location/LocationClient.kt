@@ -13,6 +13,7 @@ import com.google.android.gms.location.Priority
 import com.google.android.gms.tasks.CancellationTokenSource
 import com.google.weatherapp.data.api.ApiClient
 import com.google.weatherapp.data.api.PhotonGeocodingService
+import com.google.weatherapp.data.local.NetworkStatusHelper
 import com.google.weatherapp.data.repository.LocationSearchEngine
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -64,7 +65,8 @@ class LocationClient(
                 }
                 if (!coords.locationName.isNullOrBlank()) {
                     putString("last_location_name", coords.locationName)
-                } else if (movedSignificantly) {
+                } else if (movedSignificantly && NetworkStatusHelper.isOnline(context)) {
+                    // Keep the last known region name while offline so moving doesn't erase it
                     remove("last_location_name")
                 }
             }
@@ -136,6 +138,9 @@ class LocationClient(
     }
 
     private suspend fun resolveLocationName(lat: Double, lon: Double): String? {
+        if (!NetworkStatusHelper.isOnline(context)) {
+            return getCachedCoordinates()?.locationName
+        }
         val androidName = resolveViaAndroidGeocoder(lat, lon)
         if (!androidName.isNullOrBlank()) return androidName
 

@@ -70,6 +70,10 @@ class NotificationPreferences(private val prefs: SharedPreferences) {
         get() = prefs.getBoolean(KEY_TEMP_DROP_ENABLED, true)
         set(value) = prefs.edit().putBoolean(KEY_TEMP_DROP_ENABLED, value).apply()
 
+    var isOfflineForecastAlertsEnabled: Boolean
+        get() = prefs.getBoolean(KEY_OFFLINE_FORECAST_ALERTS_ENABLED, true)
+        set(value) = prefs.edit().putBoolean(KEY_OFFLINE_FORECAST_ALERTS_ENABLED, value).apply()
+
     // Hours and Minutes
     var morningHour: Int
         get() = prefs.getInt(KEY_MORNING_HOUR, DEFAULT_MORNING_HOUR).coerceIn(0, 23)
@@ -284,6 +288,7 @@ class NotificationPreferences(private val prefs: SharedPreferences) {
         const val KEY_AQI_ALERTS_ENABLED = "key_aqi_alerts_enabled"
         const val KEY_UV_ALERTS_ENABLED = "key_uv_alerts_enabled"
         const val KEY_TEMP_DROP_ENABLED = "key_temp_drop_enabled"
+        const val KEY_OFFLINE_FORECAST_ALERTS_ENABLED = "key_offline_forecast_alerts_enabled"
 
         private const val KEY_MORNING_HOUR = "weather_morning_hour"
         private const val KEY_MORNING_MINUTE = "weather_morning_minute"

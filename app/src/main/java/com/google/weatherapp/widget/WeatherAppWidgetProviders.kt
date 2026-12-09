@@ -10,6 +10,7 @@ import android.os.Bundle
 import android.widget.RemoteViews
 import com.google.weatherapp.MainActivity
 import com.google.weatherapp.R
+import com.google.weatherapp.data.local.NetworkStatusHelper
 import com.google.weatherapp.data.local.WeatherLocalDataSource
 import com.google.weatherapp.data.model.WeatherDashboardData
 import com.google.weatherapp.data.repository.WeatherRepository
@@ -140,6 +141,15 @@ object WeatherWidgetUpdater {
         if (freshCached != null) {
             localSource.updateActiveCacheSlot(data = freshCached, targetLocation = customLoc)
             return freshCached
+        }
+
+        if (!NetworkStatusHelper.isOnline(appContext)) {
+            val cachedCoords = locationClient.getCachedCoordinates()
+            return localSource.getOfflineWeatherForLocation(
+                location = customLoc,
+                gpsLatitude = cachedCoords?.latitude,
+                gpsLongitude = cachedCoords?.longitude
+            ) ?: localSource.getLatestCachedWeatherForActiveLocation()
         }
 
         val repo = WeatherRepository(localDataSource = localSource)

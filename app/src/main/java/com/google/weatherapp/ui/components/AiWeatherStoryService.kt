@@ -23,14 +23,23 @@ class AiWeatherStoryService {
         persona: String = "witty but helpful",
         telemetry: BentoTelemetry? = null,
         alert: SevereAlertInfo? = null,
-        nowcast: PrecipitationNowcast? = null
+        nowcast: PrecipitationNowcast? = null,
+        isOffline: Boolean = false
     ): String? {
         val alertKey = alert?.takeIf { it.riskLevel != SeverityRiskLevel.LOW }?.title.orEmpty()
         val satKey = alert?.liveSatellite?.formatCompactSummary().orEmpty()
         val precipKey = nowcast?.takeIf { it.isPrecipitationImminent }?.summaryText.orEmpty()
-        val cacheKey = "${hero.locationName}_${hero.tempDegrees}_${hero.conditionText}_${hero.isDaytime}_${alertKey}_${satKey}_${precipKey}"
+        val cacheKey = "${hero.locationName}_${hero.tempDegrees}_${hero.conditionText}_${hero.isDaytime}_${alertKey}_${satKey}_${precipKey}_$isOffline"
         synchronized(storyCache) {
             storyCache[cacheKey]?.let { return it }
+        }
+
+        if (isOffline) {
+            val offlineStory = buildOfflineStory(hero, telemetry, alert)
+            synchronized(storyCache) {
+                storyCache[cacheKey] = offlineStory
+            }
+            return offlineStory
         }
 
         return withContext(Dispatchers.IO) {
@@ -76,12 +85,44 @@ class AiWeatherStoryService {
                 null
             }
 
-            if (!story.isNullOrBlank()) {
-                synchronized(storyCache) {
-                    storyCache[cacheKey] = story
-                }
+            val finalStory = story?.takeIf { it.isNotBlank() } ?: buildOfflineStory(hero, telemetry, alert)
+            synchronized(storyCache) {
+                storyCache[cacheKey] = finalStory
             }
-            story
+            finalStory
         }
+    }
+
+    internal fun buildOfflineStory(
+        hero: HeroWeather,
+        telemetry: BentoTelemetry?,
+        alert: SevereAlertInfo?
+    ): String {
+        val cond = hero.conditionText.lowercase()
+        val firstSentence = when {
+            alert != null && alert.isVisible && alert.riskLevel != SeverityRiskLevel.LOW ->
+                "${alert.title} in the saved forecast for ${hero.locationName}, with temperatures ranging from ${hero.lowDegrees}°C to ${hero.highDegrees}°C."
+            hero.highDegrees >= 35 ->
+                "Very hot conditions ahead in ${hero.locationName}, climbing to ${hero.highDegrees}°C with ${cond} skies."
+            hero.lowDegrees <= 2 ->
+                "Chilly ${cond} conditions in ${hero.locationName}, dipping to a low of ${hero.lowDegrees}°C."
+            cond.contains("rain") || cond.contains("shower") || cond.contains("storm") ->
+                "Expect ${cond} in ${hero.locationName} today, with a high of ${hero.highDegrees}°C and low of ${hero.lowDegrees}°C."
+            else ->
+                "${hero.conditionText} in ${hero.locationName} around ${hero.tempDegrees}°C, heading for a high of ${hero.highDegrees}°C and a low of ${hero.lowDegrees}°C."
+        }
+        val secondSentence = when {
+            (telemetry?.windSpeedKmH ?: 0) >= 35 ->
+                "Breezy winds near ${telemetry?.windSpeedKmH} km/h — plan for gusts outdoors."
+            (telemetry?.maxUvIndex ?: 0) >= 8 ->
+                "Peak UV reaches ${telemetry?.maxUvIndex}, so pack sun protection for midday."
+            (telemetry?.precipitationMm ?: 0.0) >= 1.0 ->
+                "Around ${telemetry?.precipitationMm} mm of precipitation is expected today."
+            hero.highDegrees >= 35 ->
+                "Carry extra water and keep to shade during peak afternoon heat."
+            else ->
+                "Using your saved offline forecast — reconnect anytime for live radar and updates."
+        }
+        return "$firstSentence $secondSentence"
     }
 }

@@ -50,6 +50,31 @@ class WeatherRepository(
     fun getAllCachedWeatherEntries(): Map<String, WeatherDashboardData> =
         localDataSource?.getAllCachedWeatherEntries() ?: emptyMap()
 
+    fun getAllOfflineWeatherEntries(nowEpochMs: Long = System.currentTimeMillis()): Map<String, WeatherDashboardData> =
+        localDataSource?.getAllOfflineWeatherEntries(nowEpochMs = nowEpochMs) ?: emptyMap()
+
+    fun getOfflineWeatherForLocation(
+        location: SavedLocation?,
+        gpsLatitude: Double? = null,
+        gpsLongitude: Double? = null,
+        nowEpochMs: Long = System.currentTimeMillis()
+    ): WeatherDashboardData? = localDataSource?.getOfflineWeatherForLocation(
+        location = location,
+        gpsLatitude = gpsLatitude,
+        gpsLongitude = gpsLongitude,
+        nowEpochMs = nowEpochMs
+    )
+
+    fun getCachedTimestampsByKey(): Map<String, Long> =
+        localDataSource?.getCachedTimestampsByKey() ?: emptyMap()
+
+    fun getDashboardSectionOrder(): List<String>? =
+        localDataSource?.getDashboardSectionOrder()
+
+    fun saveDashboardSectionOrder(order: List<String>) {
+        localDataSource?.saveDashboardSectionOrder(order)
+    }
+
     fun locationCacheKeyFor(
         location: SavedLocation?,
         gpsLatitude: Double? = null,
@@ -375,6 +400,10 @@ class WeatherRepository(
         } catch (e: Exception) {
             android.util.Log.e(TAG, "Failed to fetch weather telemetry", e)
             localDataSource?.getCachedWeatherForLocation(
+                location = targetLocation,
+                gpsLatitude = latitude,
+                gpsLongitude = longitude
+            ) ?: localDataSource?.getOfflineWeatherForLocation(
                 location = targetLocation,
                 gpsLatitude = latitude,
                 gpsLongitude = longitude

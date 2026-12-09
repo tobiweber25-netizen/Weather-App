@@ -342,6 +342,27 @@ class WeatherMapStateHolderTest {
             assertFalse(controller.uiState.value.showIsotherms)
             controller.toggleIsotherms()
             assertTrue(controller.uiState.value.showIsotherms)
+
+            // Panning the camera and updating priorityPlaces must NOT displace the focused city's true coordinates
+            val pannedViewport = MapViewportBounds(
+                south = canonicalBounds.south + 0.5,
+                west = canonicalBounds.west + 0.5,
+                north = canonicalBounds.north - 0.5,
+                east = canonicalBounds.east - 0.5,
+                zoom = 6.2
+            )
+            controller.onViewportIdle(pannedViewport)
+            controller.updatePriorityPlaces(
+                listOf(
+                    "Stellenbosch" to GeoPoint(-33.9321, 18.8602),
+                    "Paarl" to GeoPoint(-33.7342, 18.9621)
+                )
+            )
+            val capeTownAfterPan = controller.uiState.value.temperatureSpots.first {
+                it.isPriorityCity && it.placeLabel == "Cape Town"
+            }
+            assertEquals("Focused city latitude must stay pinned to anchor after pan", lat, capeTownAfterPan.latitude, 1e-4)
+            assertEquals("Focused city longitude must stay pinned to anchor after pan", lon, capeTownAfterPan.longitude, 1e-4)
         } finally {
             controller.dispose()
             scope.cancel()

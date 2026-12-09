@@ -17,6 +17,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.core.content.res.ResourcesCompat
 import com.google.weatherapp.R
+import com.google.weatherapp.data.local.OfflineForecastProjector
 import com.google.weatherapp.data.model.BentoTelemetry
 import com.google.weatherapp.data.model.DailyItem
 import com.google.weatherapp.data.model.HeroWeather
@@ -66,7 +67,18 @@ object WeatherWidgetRenderer {
         heightDp: Int = kind.defaultHeightDp,
         useSampleWhenEmpty: Boolean = false
     ): Bitmap {
-        val weather = data ?: if (useSampleWhenEmpty) samplePreviewDashboardData() else null
+        val rawWeather = data ?: if (useSampleWhenEmpty) samplePreviewDashboardData() else null
+        val weather = if (rawWeather != null && !useSampleWhenEmpty && rawWeather.hero.lastUpdatedEpochMs > 0L) {
+            val nowMs = System.currentTimeMillis()
+            val ageMs = nowMs - rawWeather.hero.lastUpdatedEpochMs
+            if (ageMs > OfflineForecastProjector.FRESH_LIVE_THRESHOLD_MS) {
+                OfflineForecastProjector.projectForOfflineUse(rawWeather, nowMs) ?: rawWeather
+            } else {
+                rawWeather
+            }
+        } else {
+            rawWeather
+        }
         val density = context.resources.displayMetrics.density.coerceIn(1.5f, 3.0f)
         val fonts = loadTypefaces(context)
 

@@ -22,6 +22,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import com.google.weatherapp.data.model.DailyItem
 import com.google.weatherapp.theme.*
 
@@ -45,7 +46,7 @@ fun DailyForecastList(
         // Section Header
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = Arrangement.spacedBy(SpacingTokens.Small),
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(
@@ -67,13 +68,19 @@ fun DailyForecastList(
                 Text(
                     text = "10-DAY OUTLOOK",
                     style = MaterialTheme.typography.labelLarge,
-                    color = SkyTextSecondary
+                    color = SkyTextSecondary,
+                    maxLines = 1,
+                    softWrap = false
                 )
             }
             Text(
                 text = "Tap a day for wind & hours",
                 style = MaterialTheme.typography.labelSmall,
-                color = SkyTextMuted
+                color = SkyTextMuted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                textAlign = TextAlign.End,
+                modifier = Modifier.weight(1f)
             )
         }
 
@@ -120,17 +127,17 @@ private fun DailyForecastItemCard(
                 .padding(horizontal = SpacingTokens.Small, vertical = SpacingTokens.ExtraSmall)
                 .clip(RoundedCornerShape(CornerTokens.Medium))
                 .background(GlassInnerTopSheen)
-                .padding(vertical = SpacingTokens.Medium, horizontal = SpacingTokens.Small)
+                .padding(vertical = SpacingTokens.Medium, horizontal = SpacingTokens.ExtraSmall)
         } else {
             Modifier
                 .fillMaxWidth()
-                .padding(vertical = SpacingTokens.Medium, horizontal = SpacingTokens.Base)
+                .padding(vertical = SpacingTokens.Medium, horizontal = SpacingTokens.Medium)
         }
 
         Row(
             modifier = rowModifier,
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
+            horizontalArrangement = Arrangement.spacedBy(SpacingTokens.ExtraSmall)
         ) {
             // Day + Date
             Column(modifier = Modifier.width(ComponentTokens.DailyItemDayLabelWidth)) {
@@ -139,20 +146,22 @@ private fun DailyForecastItemCard(
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = if (isToday) FontWeight.Bold else FontWeight.SemiBold,
                     color = SkyTextPrimary,
-                    maxLines = 1
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
                 Text(
                     text = item.dateText,
                     style = MaterialTheme.typography.labelSmall,
                     color = SkyTextMuted,
-                    maxLines = 1
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
 
             // Luminous Glass Icon & Optional Rain Probability
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(SpacingTokens.ExtraSmall),
+                horizontalArrangement = Arrangement.spacedBy(SpacingTokens.Micro),
                 modifier = Modifier.width(ComponentTokens.DailyRainColumnWidth)
             ) {
                 NothingWeatherIcon(
@@ -168,13 +177,16 @@ private fun DailyForecastItemCard(
                         text = "${item.rainProbability}%",
                         style = MaterialTheme.typography.labelSmall,
                         fontWeight = FontWeight.Bold,
-                        color = RainDropCyan
+                        color = RainDropCyan,
+                        maxLines = 1,
+                        softWrap = false
                     )
                 }
             }
 
-            // Horizontal Min/Max Temperature Thermal Spectrum Bar
+            // Responsive Horizontal Min/Max Temperature Thermal Spectrum Bar (never clips high temp)
             Row(
+                modifier = Modifier.weight(1f),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(SpacingTokens.ExtraSmall)
             ) {
@@ -184,7 +196,7 @@ private fun DailyForecastItemCard(
                     fontWeight = FontWeight.Medium,
                     color = SkyTextSecondary,
                     textAlign = TextAlign.End,
-                    modifier = Modifier.width(ComponentTokens.DailyTempLabelWidth),
+                    modifier = Modifier.widthIn(min = ComponentTokens.DailyTempLabelWidth),
                     maxLines = 1,
                     softWrap = false
                 )
@@ -195,10 +207,10 @@ private fun DailyForecastItemCard(
                     globalMin = globalMin,
                     globalMax = globalMax,
                     currentTemp = currentTemp,
-                    modifier = Modifier.size(
-                        width = ComponentTokens.TempBarWidth,
-                        height = ComponentTokens.TempBarHeight
-                    )
+                    modifier = Modifier
+                        .weight(1f)
+                        .widthIn(min = ComponentTokens.TempBarMinWidth)
+                        .height(ComponentTokens.TempBarHeight)
                 )
 
                 Text(
@@ -207,7 +219,7 @@ private fun DailyForecastItemCard(
                     fontWeight = FontWeight.Bold,
                     color = SkyTextPrimary,
                     textAlign = TextAlign.End,
-                    modifier = Modifier.width(ComponentTokens.DailyTempLabelWidth),
+                    modifier = Modifier.widthIn(min = ComponentTokens.DailyTempLabelWidth),
                     maxLines = 1,
                     softWrap = false
                 )

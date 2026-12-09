@@ -3,6 +3,8 @@ package com.google.weatherapp.notification
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import com.google.weatherapp.data.local.NetworkStatusHelper
+import com.google.weatherapp.data.local.OfflineForecastProjector
 import com.google.weatherapp.data.local.WeatherLocalDataSource
 import java.util.Calendar
 
@@ -36,17 +38,36 @@ open class WeatherNotificationReceiver : BroadcastReceiver() {
         }
     }
 
+    private fun resolveImmediateBriefingData(
+        context: Context,
+        prefs: NotificationPreferences
+    ): com.google.weatherapp.data.model.WeatherDashboardData? {
+        val cached = WeatherLocalDataSource(context).getDeviceWeather()
+        if (cached == null) {
+            return if (WeatherNotificationHelper.notificationDispatcherOverride != null) {
+                WeatherNotificationScheduler.getEffectiveDashboardData(context)
+            } else {
+                null
+            }
+        }
+        if (WeatherNotificationScheduler.isForToday(cached)) {
+            return cached
+        }
+        // When offline, advance the saved 10-day forecast to today so briefings keep working on trips
+        if (!NetworkStatusHelper.isOnline(context) && prefs.isOfflineForecastAlertsEnabled) {
+            return OfflineForecastProjector.projectForOfflineUse(cached)
+        }
+        return null
+    }
+
     internal fun handleMorningAlarm(
         context: Context,
         prefs: NotificationPreferences = preferencesProvider?.invoke(context) ?: NotificationPreferences(context)
     ) {
         if (prefs.canPostMorningNotification()) {
-            val cached = WeatherLocalDataSource(context).getDeviceWeather()
-            val hasFreshTodayData = WeatherNotificationHelper.notificationDispatcherOverride != null ||
-                (cached != null && WeatherNotificationScheduler.isForToday(cached))
-            if (hasFreshTodayData) {
-                val data = cached ?: WeatherNotificationScheduler.getEffectiveDashboardData(context)
-                val posted = WeatherNotificationHelper.showMorningBriefingNotification(context, data)
+            val immediateData = resolveImmediateBriefingData(context, prefs)
+            if (immediateData != null) {
+                val posted = WeatherNotificationHelper.showMorningBriefingNotification(context, immediateData)
                 if (posted) {
                     prefs.recordMorningNotificationPosted()
                 }
@@ -65,12 +86,9 @@ open class WeatherNotificationReceiver : BroadcastReceiver() {
         prefs: NotificationPreferences = preferencesProvider?.invoke(context) ?: NotificationPreferences(context)
     ) {
         if (prefs.canPostEveningNotification()) {
-            val cached = WeatherLocalDataSource(context).getDeviceWeather()
-            val hasFreshTodayData = WeatherNotificationHelper.notificationDispatcherOverride != null ||
-                (cached != null && WeatherNotificationScheduler.isForToday(cached))
-            if (hasFreshTodayData) {
-                val data = cached ?: WeatherNotificationScheduler.getEffectiveDashboardData(context)
-                val posted = WeatherNotificationHelper.showTomorrowWeatherNotification(context, data)
+            val immediateData = resolveImmediateBriefingData(context, prefs)
+            if (immediateData != null) {
+                val posted = WeatherNotificationHelper.showTomorrowWeatherNotification(context, immediateData)
                 if (posted) {
                     prefs.recordEveningNotificationPosted()
                 }
@@ -101,12 +119,9 @@ open class WeatherNotificationReceiver : BroadcastReceiver() {
             )
         ) {
             if (prefs.canPostMorningNotification()) {
-                val cached = WeatherLocalDataSource(context).getDeviceWeather()
-                val hasFreshTodayData = WeatherNotificationHelper.notificationDispatcherOverride != null ||
-                    (cached != null && WeatherNotificationScheduler.isForToday(cached))
-                if (hasFreshTodayData) {
-                    val data = cached ?: WeatherNotificationScheduler.getEffectiveDashboardData(context)
-                    val posted = WeatherNotificationHelper.showMorningBriefingNotification(context, data)
+                val immediateData = resolveImmediateBriefingData(context, prefs)
+                if (immediateData != null) {
+                    val posted = WeatherNotificationHelper.showMorningBriefingNotification(context, immediateData)
                     if (posted) {
                         prefs.recordMorningNotificationPosted()
                     }
@@ -124,12 +139,9 @@ open class WeatherNotificationReceiver : BroadcastReceiver() {
             )
         ) {
             if (prefs.canPostEveningNotification()) {
-                val cached = WeatherLocalDataSource(context).getDeviceWeather()
-                val hasFreshTodayData = WeatherNotificationHelper.notificationDispatcherOverride != null ||
-                    (cached != null && WeatherNotificationScheduler.isForToday(cached))
-                if (hasFreshTodayData) {
-                    val data = cached ?: WeatherNotificationScheduler.getEffectiveDashboardData(context)
-                    val posted = WeatherNotificationHelper.showTomorrowWeatherNotification(context, data)
+                val immediateData = resolveImmediateBriefingData(context, prefs)
+                if (immediateData != null) {
+                    val posted = WeatherNotificationHelper.showTomorrowWeatherNotification(context, immediateData)
                     if (posted) {
                         prefs.recordEveningNotificationPosted()
                     }

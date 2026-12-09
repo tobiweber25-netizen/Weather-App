@@ -4,6 +4,7 @@ import android.app.Application
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.google.weatherapp.data.local.NetworkStatusHelper
 import com.google.weatherapp.data.local.WeatherLocalDataSource
 import com.google.weatherapp.data.model.SavedLocation
 import com.google.weatherapp.data.repository.LocationSearchEngine
@@ -65,6 +66,12 @@ class WeatherViewModel @JvmOverloads constructor(
     private val _searchState = MutableStateFlow<LocationSearchState>(LocationSearchState.Idle)
     val searchState: StateFlow<LocationSearchState> = _searchState.asStateFlow()
 
+    private val _isDownloadingOfflinePack = MutableStateFlow(false)
+    val isDownloadingOfflinePack: StateFlow<Boolean> = _isDownloadingOfflinePack.asStateFlow()
+
+    private val _cachedPageTimestamps = MutableStateFlow<Map<String, Long>>(emptyMap())
+    val cachedPageTimestamps: StateFlow<Map<String, Long>> = _cachedPageTimestamps.asStateFlow()
+
     private var navSequence = 0L
     private val _navigationEvent = MutableStateFlow(
         PageNavigationEvent(
@@ -84,6 +91,105 @@ class WeatherViewModel @JvmOverloads constructor(
     private var hasHydratedCache = false
 
     fun hasLocationPermission(): Boolean = locationClient.hasLocationPermission()
+
+    fun getDashboardSectionOrder(): List<String>? = repository.getDashboardSectionOrder()
+
+    fun saveDashboardSectionOrder(order: List<String>) {
+        repository.saveDashboardSectionOrder(order)
+    }
+
+    fun refreshCachedTimestamps() {
+        vmScope.launch(ioDispatcher) {
+            val rawTimestamps = repository.getCachedTimestampsByKey()
+            val mapped = mutableMapOf<String, Long>()
+            val gpsCoords = locationClient.getCachedCoordinates()
+            val gpsKey = repository.locationCacheKeyFor(null, gpsCoords?.latitude, gpsCoords?.longitude)
+            val gpsTs = listOfNotNull(
+                gpsKey?.let { rawTimestamps[it] },
+                rawTimestamps["gps"]
+            ).maxOrNull()
+            if (gpsTs != null && gpsTs > 0L) {
+                mapped[PAGE_KEY_GPS] = gpsTs
+            }
+            _savedLocations.value.forEach { loc ->
+                val cacheKey = repository.locationCacheKeyFor(loc)
+                val ts = cacheKey?.let { rawTimestamps[it] }
+                if (ts != null && ts > 0L) {
+                    mapped[pageKeyFor(loc)] = ts
+                }
+            }
+            _cachedPageTimestamps.value = mapped
+        }
+    }
+
+    /**
+     * Downloads fresh 10-day + hourly forecasts for Current Location and every saved place
+     * so the entire trip is ready for up to 10 days of offline viewing and alerts.
+     */
+    fun downloadOfflinePack(onFinished: (syncedCount: Int, totalCount: Int) -> Unit = { _, _ -> }) {
+        if (_isDownloadingOfflinePack.value) return
+        vmScope.launch {
+            if (!NetworkStatusHelper.isOnline(getApplication())) {
+                onFinished(0, _savedLocations.value.size + 1)
+                return@launch
+            }
+            _isDownloadingOfflinePack.value = true
+            var synced = 0
+            val saved = _savedLocations.value
+            val total = saved.size + 1
+            try {
+                withContext(ioDispatcher) {
+                    // 1. Current GPS location
+                    try {
+                        val coords = locationClient.fetchLocation(forceFresh = false)
+                        if (coords != null) {
+                            val activeIsGps = pageKeyFor(_selectedCustomLocation.value) == PAGE_KEY_GPS
+                            val data = repository.getWeatherData(
+                                latitude = coords.latitude,
+                                longitude = coords.longitude,
+                                resolvedLocationName = coords.locationName,
+                                altitude = coords.altitude,
+                                targetLocation = null,
+                                shouldUpdateActiveCacheSlot = { activeIsGps },
+                                includeSecondaryFeeds = true
+                            )
+                            _pageStates.update { it + (PAGE_KEY_GPS to WeatherUiState.Success(data)) }
+                            if (activeIsGps) _uiState.value = WeatherUiState.Success(data)
+                            synced++
+                        }
+                    } catch (_: Exception) {
+                        // Continue syncing remaining places
+                    }
+
+                    // 2. Every saved place
+                    for (loc in saved) {
+                        try {
+                            val key = pageKeyFor(loc)
+                            val isActive = { pageKeyFor(_selectedCustomLocation.value) == key }
+                            val data = repository.getWeatherData(
+                                latitude = loc.latitude,
+                                longitude = loc.longitude,
+                                resolvedLocationName = loc.name,
+                                fallbackTimezone = loc.timezone,
+                                targetLocation = loc,
+                                shouldUpdateActiveCacheSlot = isActive,
+                                includeSecondaryFeeds = false
+                            )
+                            _pageStates.update { it + (key to WeatherUiState.Success(data)) }
+                            if (isActive()) _uiState.value = WeatherUiState.Success(data)
+                            synced++
+                        } catch (_: Exception) {
+                            // Continue syncing remaining places
+                        }
+                    }
+                }
+                refreshCachedTimestamps()
+            } finally {
+                _isDownloadingOfflinePack.value = false
+                onFinished(synced, total)
+            }
+        }
+    }
 
     /**
      * Ordered swipe pages: index 0 is always Current Location (null), followed by each saved place.
@@ -123,12 +229,14 @@ class WeatherViewModel @JvmOverloads constructor(
                 }
             }
             hasHydratedCache = true
+            refreshCachedTimestamps()
             val activeLoc = _selectedCustomLocation.value
             val activeKey = pageKeyFor(activeLoc)
             val initialCached = _pageStates.value[activeKey]
+            val isOnline = NetworkStatusHelper.isOnline(getApplication())
             if (initialCached is WeatherUiState.Success) {
                 _uiState.value = initialCached
-                if (pageJobs[activeKey]?.isActive != true) {
+                if (isOnline && pageJobs[activeKey]?.isActive != true) {
                     fetchPageWeather(location = activeLoc, showInitialLoading = false)
                 }
             } else {
@@ -137,7 +245,9 @@ class WeatherViewModel @JvmOverloads constructor(
                     fetchPageWeather(location = activeLoc, showInitialLoading = true)
                 }
             }
-            prefetchAdjacentPages(activePageIndex())
+            if (isOnline) {
+                prefetchAdjacentPages(activePageIndex())
+            }
         }
         if (enablePolling) {
             startPolling()
@@ -145,8 +255,7 @@ class WeatherViewModel @JvmOverloads constructor(
     }
 
     private fun loadHydratedCachedPages(): Map<String, WeatherUiState> {
-        val allCached = repository.getAllCachedWeatherEntries()
-        if (allCached.isEmpty()) return emptyMap()
+        val allCached = repository.getAllOfflineWeatherEntries()
         val initialMap = mutableMapOf<String, WeatherUiState>()
         val lastCoords = locationClient.getCachedCoordinates()
         val gpsCacheKey = repository.locationCacheKeyFor(
@@ -154,8 +263,14 @@ class WeatherViewModel @JvmOverloads constructor(
             gpsLatitude = lastCoords?.latitude,
             gpsLongitude = lastCoords?.longitude
         )
-        if (gpsCacheKey != null) {
-            allCached[gpsCacheKey]?.let { initialMap[PAGE_KEY_GPS] = WeatherUiState.Success(it) }
+        val gpsData = gpsCacheKey?.let { allCached[it] }
+            ?: repository.getOfflineWeatherForLocation(
+                location = null,
+                gpsLatitude = lastCoords?.latitude,
+                gpsLongitude = lastCoords?.longitude
+            )
+        if (gpsData != null) {
+            initialMap[PAGE_KEY_GPS] = WeatherUiState.Success(gpsData)
         }
         _savedLocations.value.forEach { loc ->
             val cacheKey = repository.locationCacheKeyFor(location = loc)
@@ -473,6 +588,10 @@ class WeatherViewModel @JvmOverloads constructor(
                             location = location,
                             gpsLatitude = lastCoords?.latitude,
                             gpsLongitude = lastCoords?.longitude
+                        ) ?: repository.getOfflineWeatherForLocation(
+                            location = location,
+                            gpsLatitude = lastCoords?.latitude,
+                            gpsLongitude = lastCoords?.longitude
                         )
                     }
                     if (diskCached != null) {
@@ -491,6 +610,43 @@ class WeatherViewModel @JvmOverloads constructor(
                             scheduleWidgetUpdate(diskCached)
                         }
                         if (isPrefetch) return@launch
+                    }
+                }
+
+                // Short-circuit cleanly when device is offline: serve projected cached forecast immediately
+                if (!NetworkStatusHelper.isOnline(getApplication())) {
+                    val offlineData = withContext(ioDispatcher) {
+                        val lastCoords = if (location == null) locationClient.getCachedCoordinates() else null
+                        repository.getOfflineWeatherForLocation(
+                            location = location,
+                            gpsLatitude = lastCoords?.latitude,
+                            gpsLongitude = lastCoords?.longitude
+                        )
+                    }
+                    if (offlineData != null) {
+                        val offlineState = WeatherUiState.Success(offlineData)
+                        _pageStates.update { it + (key to offlineState) }
+                        if (isActivePage()) {
+                            _uiState.value = offlineState
+                            withContext(ioDispatcher) {
+                                repository.syncActiveWidgetCache(
+                                    data = offlineData,
+                                    targetLocation = location,
+                                    shouldUpdate = isActivePage
+                                )
+                            }
+                            scheduleWidgetUpdate(offlineData)
+                        }
+                        return@launch
+                    } else if (!isPrefetch) {
+                        val errState = WeatherUiState.Error(
+                            "You're offline and no saved forecast is stored for this location yet. Connect once to save up to 10 days for offline use."
+                        )
+                        _pageStates.update { it + (key to errState) }
+                        if (isActivePage()) _uiState.value = errState
+                        return@launch
+                    } else {
+                        return@launch
                     }
                 }
 
@@ -554,6 +710,7 @@ class WeatherViewModel @JvmOverloads constructor(
                 val successState = WeatherUiState.Success(data)
                 pageFetchTimestamps[key] = System.currentTimeMillis()
                 _pageStates.update { it + (key to successState) }
+                refreshCachedTimestamps()
 
                 if (isActivePage()) {
                     _uiState.value = successState
@@ -575,6 +732,10 @@ class WeatherViewModel @JvmOverloads constructor(
                     val fallback = withContext(ioDispatcher) {
                         val lastCoords = if (location == null) locationClient.getCachedCoordinates() else null
                         repository.getCachedWeatherForLocation(
+                            location = location,
+                            gpsLatitude = lastCoords?.latitude,
+                            gpsLongitude = lastCoords?.longitude
+                        ) ?: repository.getOfflineWeatherForLocation(
                             location = location,
                             gpsLatitude = lastCoords?.latitude,
                             gpsLongitude = lastCoords?.longitude

@@ -185,15 +185,25 @@ fun WeatherMapScreen(
                 val minSepSq = minSepPx * minSepPx
                 val topMarginPx = with(density) { MapTokens.TempBadgeEdgeMarginTop.toPx() }
                 val bottomMarginPx = with(density) { MapTokens.TempBadgeEdgeMarginBottom.toPx() }
-                val leftMarginPx = with(density) { MapTokens.TempBadgeEdgeMarginHorizontal.toPx() }
-                val rightMarginPx = with(density) {
+                val baseSideMarginPx = with(density) { MapTokens.TempBadgeEdgeMarginHorizontal.toPx() }
+                val baseRightRailMarginPx = with(density) {
                     (MapTokens.LayerRailWidth + MapTokens.TempBadgeEdgeMarginHorizontal).toPx()
                 }
+                val regionalHalfWidthPx = with(density) { MapTokens.TempBadgeApproxHalfWidth.toPx() }
+                val priorityHalfWidthPx = with(density) { MapTokens.TempBadgePriorityApproxHalfWidth.toPx() }
                 val acceptedScreenPoints = mutableListOf<Pair<Float, Float>>()
 
                 uiState.temperatureSpots.forEach { spot ->
                     val pt = currentProjector(LatLng(spot.latitude, spot.longitude))
                     if (pt != null && pt.visible) {
+                        val isNamedCity = spot.isPriorityCity && !spot.placeLabel.isNullOrBlank()
+                        val extraHalfWidthPx = if (isNamedCity) {
+                            (priorityHalfWidthPx - regionalHalfWidthPx).coerceAtLeast(0f)
+                        } else {
+                            0f
+                        }
+                        val leftMarginPx = baseSideMarginPx + extraHalfWidthPx
+                        val rightMarginPx = baseRightRailMarginPx + extraHalfWidthPx
                         val withinSafeHud = if (containerSize.width > 0 && containerSize.height > 0) {
                             pt.xPx >= leftMarginPx &&
                                 pt.xPx <= (containerSize.width - rightMarginPx) &&
@@ -1111,10 +1121,20 @@ private fun TemperatureSpotBadge(
 ) {
     val density = LocalDensity.current
     val isNamedCity = spot.isPriorityCity && !spot.placeLabel.isNullOrBlank()
-    val halfWidthPx = with(density) {
-        (if (isNamedCity) MapTokens.TempBadgePriorityApproxHalfWidth else MapTokens.TempBadgeApproxHalfWidth).toPx()
+    var measuredWidthPx by remember(spot.placeLabel, spot.isPriorityCity) { mutableIntStateOf(0) }
+    var measuredHeightPx by remember(spot.placeLabel, spot.isPriorityCity) { mutableIntStateOf(0) }
+    val halfWidthPx = if (measuredWidthPx > 0) {
+        measuredWidthPx * 0.5f
+    } else {
+        with(density) {
+            (if (isNamedCity) MapTokens.TempBadgePriorityApproxHalfWidth else MapTokens.TempBadgeApproxHalfWidth).toPx()
+        }
     }
-    val halfHeightPx = with(density) { MapTokens.TempBadgeApproxHalfHeight.toPx() }
+    val halfHeightPx = if (measuredHeightPx > 0) {
+        measuredHeightPx * 0.5f
+    } else {
+        with(density) { MapTokens.TempBadgeApproxHalfHeight.toPx() }
+    }
     val thermalColor = Color(spot.colorArgb)
     val labelText = if (isNamedCity) {
         "${spot.placeLabel} · ${spot.temperatureC}°"
@@ -1126,6 +1146,10 @@ private fun TemperatureSpotBadge(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(SpacingTokens.ExtraSmall),
         modifier = Modifier
+            .onSizeChanged { size ->
+                measuredWidthPx = size.width
+                measuredHeightPx = size.height
+            }
             .offset {
                 IntOffset(
                     (xPx - halfWidthPx).roundToInt(),

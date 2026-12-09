@@ -11,6 +11,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import com.google.weatherapp.MainActivity
 import com.google.weatherapp.R
+import com.google.weatherapp.data.local.OfflineForecastProjector
 import com.google.weatherapp.data.model.SeverityRiskLevel
 import com.google.weatherapp.data.model.WeatherDashboardData
 import com.google.weatherapp.data.repository.WeatherMapper
@@ -93,6 +94,15 @@ object WeatherNotificationHelper {
     // Backward compatibility alias
     fun createNotificationChannel(context: Context) = createNotificationChannels(context)
 
+    private fun withOfflineSubText(base: String, data: WeatherDashboardData): String =
+        if (data.isOfflineData) "$base · Offline" else base
+
+    private fun withOfflineFooter(expandedText: String, data: WeatherDashboardData): String {
+        if (!data.isOfflineData) return expandedText
+        val ageLabel = OfflineForecastProjector.formatOfflineAgeLabel(data.hero.lastUpdatedEpochMs)
+        return "$expandedText\nOffline forecast (last synced $ageLabel)."
+    }
+
     internal fun resolveTodayAndTomorrow(
         data: WeatherDashboardData,
         referenceDate: java.time.LocalDate? = null
@@ -137,8 +147,8 @@ object WeatherNotificationHelper {
             notificationId = NOTIFICATION_ID_FORECAST,
             title = summary.title,
             conciseText = summary.conciseText,
-            expandedText = summary.expandedDetails,
-            subText = "Evening Outlook",
+            expandedText = withOfflineFooter(summary.expandedDetails, data),
+            subText = withOfflineSubText("Evening Outlook", data),
             priority = NotificationCompat.PRIORITY_DEFAULT
         )
     }
@@ -177,8 +187,8 @@ object WeatherNotificationHelper {
             notificationId = NOTIFICATION_ID_FORECAST,
             title = summary.title,
             conciseText = summary.conciseText,
-            expandedText = summary.expandedDetails,
-            subText = "Morning Briefing",
+            expandedText = withOfflineFooter(summary.expandedDetails, data),
+            subText = withOfflineSubText("Morning Briefing", data),
             priority = NotificationCompat.PRIORITY_DEFAULT
         )
     }
@@ -274,8 +284,8 @@ object WeatherNotificationHelper {
             notificationId = NOTIFICATION_ID_SEVERE,
             title = summary.title,
             conciseText = summary.conciseText,
-            expandedText = summary.expandedDetails,
-            subText = "Severe Weather",
+            expandedText = withOfflineFooter(summary.expandedDetails, data),
+            subText = withOfflineSubText("Severe Weather", data),
             priority = NotificationCompat.PRIORITY_HIGH
         )
     }
@@ -283,9 +293,10 @@ object WeatherNotificationHelper {
     fun showExtremeHeatNotification(
         context: Context,
         data: WeatherDashboardData,
-        currentLocalHour: Int? = null
+        currentLocalHour: Int? = null,
+        referenceDate: java.time.LocalDate? = null
     ): Boolean {
-        val (today, _) = resolveTodayAndTomorrow(data)
+        val (today, _) = resolveTodayAndTomorrow(data, referenceDate)
         if (today == null) return false
         if (!WeatherNotificationScheduler.isExtremeHeatAlert(today, data.hero, currentLocalHour)) return false
         createNotificationChannels(context)
@@ -302,17 +313,18 @@ object WeatherNotificationHelper {
             notificationId = NOTIFICATION_ID_HEAT,
             title = summary.title,
             conciseText = summary.conciseText,
-            expandedText = summary.expandedDetails,
-            subText = "Heat Warning",
+            expandedText = withOfflineFooter(summary.expandedDetails, data),
+            subText = withOfflineSubText("Heat Warning", data),
             priority = NotificationCompat.PRIORITY_HIGH
         )
     }
 
     fun showFreezeHazardNotification(
         context: Context,
-        data: WeatherDashboardData
+        data: WeatherDashboardData,
+        referenceDate: java.time.LocalDate? = null
     ): Boolean {
-        val (today, _) = resolveTodayAndTomorrow(data)
+        val (today, _) = resolveTodayAndTomorrow(data, referenceDate)
         if (today == null) return false
         if (!WeatherNotificationScheduler.isFreezeHazard(today, data.telemetry)) return false
         createNotificationChannels(context)
@@ -329,8 +341,8 @@ object WeatherNotificationHelper {
             notificationId = NOTIFICATION_ID_FREEZE,
             title = summary.title,
             conciseText = summary.conciseText,
-            expandedText = summary.expandedDetails,
-            subText = "Freeze Hazard",
+            expandedText = withOfflineFooter(summary.expandedDetails, data),
+            subText = withOfflineSubText("Freeze Hazard", data),
             priority = NotificationCompat.PRIORITY_HIGH
         )
     }
@@ -338,9 +350,10 @@ object WeatherNotificationHelper {
     fun showGaleWindNotification(
         context: Context,
         data: WeatherDashboardData,
-        currentLocalHour: Int? = null
+        currentLocalHour: Int? = null,
+        referenceDate: java.time.LocalDate? = null
     ): Boolean {
-        val (today, _) = resolveTodayAndTomorrow(data)
+        val (today, _) = resolveTodayAndTomorrow(data, referenceDate)
         if (!WeatherNotificationScheduler.isGaleWindAlert(data.telemetry, today, currentLocalHour)) return false
         createNotificationChannels(context)
 
@@ -372,8 +385,8 @@ object WeatherNotificationHelper {
             notificationId = NOTIFICATION_ID_WIND,
             title = summary.title,
             conciseText = summary.conciseText,
-            expandedText = summary.expandedDetails,
-            subText = "Wind Alert",
+            expandedText = withOfflineFooter(summary.expandedDetails, data),
+            subText = withOfflineSubText("Wind Alert", data),
             priority = NotificationCompat.PRIORITY_HIGH
         )
     }
@@ -428,9 +441,10 @@ object WeatherNotificationHelper {
 
     fun showExtremeUvNotification(
         context: Context,
-        data: WeatherDashboardData
+        data: WeatherDashboardData,
+        referenceDate: java.time.LocalDate? = null
     ): Boolean {
-        val (today, _) = resolveTodayAndTomorrow(data)
+        val (today, _) = resolveTodayAndTomorrow(data, referenceDate)
         if (today == null) return false
         if (!WeatherNotificationScheduler.isExtremeUvAlert(today, data.telemetry)) return false
         createNotificationChannels(context)
@@ -447,17 +461,18 @@ object WeatherNotificationHelper {
             notificationId = NOTIFICATION_ID_UV,
             title = summary.title,
             conciseText = summary.conciseText,
-            expandedText = summary.expandedDetails,
-            subText = "UV Alert",
+            expandedText = withOfflineFooter(summary.expandedDetails, data),
+            subText = withOfflineSubText("UV Alert", data),
             priority = NotificationCompat.PRIORITY_DEFAULT
         )
     }
 
     fun showTempDropNotification(
         context: Context,
-        data: WeatherDashboardData
+        data: WeatherDashboardData,
+        referenceDate: java.time.LocalDate? = null
     ): Boolean {
-        val (today, tomorrow) = resolveTodayAndTomorrow(data)
+        val (today, tomorrow) = resolveTodayAndTomorrow(data, referenceDate)
         if (today == null || tomorrow == null) return false
         if (!WeatherNotificationScheduler.isSharpTempDropAlert(today, tomorrow)) return false
         createNotificationChannels(context)
@@ -474,8 +489,8 @@ object WeatherNotificationHelper {
             notificationId = NOTIFICATION_ID_TEMP_DROP,
             title = summary.title,
             conciseText = summary.conciseText,
-            expandedText = summary.expandedDetails,
-            subText = "Temperature Drop",
+            expandedText = withOfflineFooter(summary.expandedDetails, data),
+            subText = withOfflineSubText("Temperature Drop", data),
             priority = NotificationCompat.PRIORITY_DEFAULT
         )
     }

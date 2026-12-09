@@ -82,6 +82,8 @@ fun WeatherScreen(
     val selectedCustomLocation by viewModel.selectedCustomLocation.collectAsStateWithLifecycle()
     val searchState by viewModel.searchState.collectAsStateWithLifecycle()
     val navigationEvent by viewModel.navigationEvent.collectAsStateWithLifecycle()
+    val isDownloadingOfflinePack by viewModel.isDownloadingOfflinePack.collectAsStateWithLifecycle()
+    val cachedPageTimestamps by viewModel.cachedPageTimestamps.collectAsStateWithLifecycle()
 
     val pages = remember(savedLocations) {
         listOf<SavedLocation?>(null) + savedLocations
@@ -298,15 +300,23 @@ fun WeatherScreen(
     )
 
     var widgetOrder by remember {
-        mutableStateOf(
-            listOf(
-                DashboardSection.HERO,
-                DashboardSection.ALERT,
-                DashboardSection.HOURLY,
-                DashboardSection.DAILY,
-                DashboardSection.TELEMETRY
-            )
+        val defaultOrder = listOf(
+            DashboardSection.HERO,
+            DashboardSection.ALERT,
+            DashboardSection.HOURLY,
+            DashboardSection.DAILY,
+            DashboardSection.TELEMETRY
         )
+        val savedNames = viewModel.getDashboardSectionOrder()
+        val restored = savedNames?.mapNotNull { name ->
+            DashboardSection.entries.firstOrNull { it.name == name }
+        }?.distinct().orEmpty()
+        val fullOrder = if (restored.size == defaultOrder.size) {
+            restored
+        } else {
+            restored + defaultOrder.filterNot { it in restored }
+        }
+        mutableStateOf(fullOrder)
     }
 
     fun openWeatherMap(layer: WeatherMapLayer) {
@@ -811,9 +821,11 @@ fun WeatherScreen(
                                         val fromIdx = widgetOrder.indexOfFirst { it.name == from.key }
                                         val toIdx = widgetOrder.indexOfFirst { it.name == to.key }
                                         if (fromIdx >= 0 && toIdx >= 0 && fromIdx != toIdx) {
-                                            widgetOrder = widgetOrder.toMutableList().apply {
+                                            val updatedOrder = widgetOrder.toMutableList().apply {
                                                 add(toIdx, removeAt(fromIdx))
                                             }
+                                            widgetOrder = updatedOrder
+                                            viewModel.saveDashboardSectionOrder(updatedOrder.map { it.name })
                                         }
                                     }
 
@@ -860,6 +872,7 @@ fun WeatherScreen(
                                                         alert = data.alert,
                                                         locationTimezone = data.timezone ?: pageLocation?.timezone,
                                                         isCurrentGps = pageIndex == 0,
+                                                        isOfflineData = data.isOfflineData,
                                                         pageCount = pages.size,
                                                         activePageIndex = pageIndex,
                                                         onSelectPageIndex = { idx ->
@@ -960,6 +973,18 @@ fun WeatherScreen(
                             savedLocations = savedLocations,
                             selectedCustomLocation = selectedCustomLocation,
                             searchState = searchState,
+                            isDownloadingOfflinePack = isDownloadingOfflinePack,
+                            cachedPageTimestamps = cachedPageTimestamps,
+                            onDownloadOfflinePack = {
+                                viewModel.downloadOfflinePack { synced, total ->
+                                    val msg = when {
+                                        synced == 0 -> "No internet connection — connect once to save offline forecasts."
+                                        synced == total -> "Saved 10-day offline forecasts for all $synced places."
+                                        else -> "Saved offline forecasts for $synced of $total places."
+                                    }
+                                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                                }
+                            },
                             onSearchQueryChanged = { viewModel.searchCities(it) },
                             onSelectLocation = { loc ->
                                 selectedDay = null

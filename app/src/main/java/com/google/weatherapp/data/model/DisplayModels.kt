@@ -264,5 +264,6 @@ data class WeatherDashboardData(
     val timezone: String? = null,
     val latitude: Double? = null,
     val longitude: Double? = null,
-    val liveSatellite: LiveSatelliteStormObservation? = null
+    val liveSatellite: LiveSatelliteStormObservation? = null,
+    val isOfflineData: Boolean = false
 )

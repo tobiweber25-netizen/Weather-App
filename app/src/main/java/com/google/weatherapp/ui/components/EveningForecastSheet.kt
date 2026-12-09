@@ -22,6 +22,7 @@ import androidx.compose.material.icons.filled.AcUnit
 import androidx.compose.material.icons.filled.Air
 import androidx.compose.material.icons.filled.Bedtime
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.Eco
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.Thermostat
@@ -83,6 +84,7 @@ fun EveningForecastSheet(
     var aqiEnabled by remember { mutableStateOf(notificationPrefs.isPoorAqiEnabled) }
     var uvEnabled by remember { mutableStateOf(notificationPrefs.isExtremeUvEnabled) }
     var tempDropEnabled by remember { mutableStateOf(notificationPrefs.isSharpTempDropEnabled) }
+    var offlineAlertsEnabled by remember { mutableStateOf(notificationPrefs.isOfflineForecastAlertsEnabled) }
 
     LifecycleResumeEffect(Unit) {
         systemNotificationsAllowed = NotificationManagerCompat.from(context).areNotificationsEnabled()
@@ -374,6 +376,20 @@ fun EveningForecastSheet(
                     .padding(SpacingTokens.Base),
                 verticalArrangement = Arrangement.spacedBy(SpacingTokens.Micro)
             ) {
+                NotificationCategoryItem(
+                    icon = Icons.Default.CloudOff,
+                    title = "Offline Briefings & Forecast Alerts",
+                    description = "Keep daily briefings and forecasted warnings (heat, freeze, wind, UV, cold fronts, storms) running up to 10 days without internet using your last saved forecast",
+                    checked = offlineAlertsEnabled,
+                    enabled = isEnabled,
+                    onCheckedChange = {
+                        offlineAlertsEnabled = it
+                        notificationPrefs.isOfflineForecastAlertsEnabled = it
+                    }
+                )
+
+                HorizontalDivider(color = cardBorder, thickness = BorderTokens.Hairline)
+
                 NotificationCategoryItem(
                     icon = Icons.Default.WbSunny,
                     title = "Morning Briefing",

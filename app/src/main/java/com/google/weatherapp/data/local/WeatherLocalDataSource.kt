@@ -101,6 +101,102 @@ class WeatherLocalDataSource(
         return result
     }
 
+    /**
+     * Reads all cached entries that can still be projected forward to today's date (up to 10 days offline).
+     * Fresh entries within [freshMaxAgeMs] are returned live; older entries are projected via
+     * [OfflineForecastProjector] so offline startup works instantly without errors.
+     */
+    fun getAllOfflineWeatherEntries(
+        nowEpochMs: Long = System.currentTimeMillis(),
+        freshMaxAgeMs: Long = 30 * 60 * 1000L
+    ): Map<String, WeatherDashboardData> {
+        val rawMap = synchronized(CACHE_MAP_LOCK) {
+            loadLocationCacheMap()
+        }
+        if (rawMap.isEmpty()) return emptyMap()
+        val result = LinkedHashMap<String, WeatherDashboardData>(rawMap.size)
+        rawMap.forEach { (key, entry) ->
+            val isFresh = entry.timestampMs != 0L && (nowEpochMs - entry.timestampMs) in 0..freshMaxAgeMs
+            val freshValid = if (isFresh) validateFreshForLocalDate(entry.data) else null
+            if (freshValid != null) {
+                result[key] = freshValid
+            } else {
+                val projected = OfflineForecastProjector.projectForOfflineUse(entry.data, nowEpochMs)
+                if (projected != null) {
+                    result[key] = projected
+                }
+            }
+        }
+        return result
+    }
+
+    /**
+     * Reads a saved forecast for a location for offline use (up to 10 days old), projecting it
+     * forward to today's date and current local hour. For GPS pages, falls back to the last
+     * saved device weather even if the user has traveled more than 1 km while offline.
+     */
+    fun getOfflineWeatherForLocation(
+        location: SavedLocation?,
+        gpsLatitude: Double? = null,
+        gpsLongitude: Double? = null,
+        nowEpochMs: Long = System.currentTimeMillis()
+    ): WeatherDashboardData? {
+        val rawMap = synchronized(CACHE_MAP_LOCK) {
+            loadLocationCacheMap()
+        }
+        val exactKey = locationKeyFor(location, gpsLatitude, gpsLongitude)
+        if (exactKey != null) {
+            rawMap[exactKey]?.data?.let { data ->
+                OfflineForecastProjector.projectForOfflineUse(data, nowEpochMs)?.let { return it }
+            }
+        }
+
+        if (location == null || location.isCurrentGps) {
+            getDeviceWeather(maxAgeMs = Long.MAX_VALUE, now = nowEpochMs)?.let { deviceData ->
+                OfflineForecastProjector.projectForOfflineUse(deviceData, nowEpochMs)?.let { return it }
+            }
+            // Fall back to the most recent cached GPS slot if available
+            val latestGps = rawMap.entries
+                .filter { it.key == "gps" || it.key.startsWith("gps_") }
+                .maxByOrNull { it.value.timestampMs }
+                ?.value?.data
+            if (latestGps != null) {
+                OfflineForecastProjector.projectForOfflineUse(latestGps, nowEpochMs)?.let { return it }
+            }
+        }
+        return null
+    }
+
+    fun getCachedTimestampsByKey(): Map<String, Long> {
+        val rawMap = synchronized(CACHE_MAP_LOCK) {
+            loadLocationCacheMap()
+        }
+        val result = LinkedHashMap<String, Long>(rawMap.size)
+        rawMap.forEach { (key, entry) ->
+            if (entry.timestampMs > 0L) {
+                result[key] = entry.timestampMs
+            }
+        }
+        val deviceTs = prefs.getLong(KEY_DEVICE_WEATHER_TIMESTAMP, 0L)
+        if (deviceTs > 0L) {
+            result["gps"] = maxOf(result["gps"] ?: 0L, deviceTs)
+        }
+        return result
+    }
+
+    fun getDashboardSectionOrder(): List<String>? {
+        val raw = prefs.getString(KEY_DASHBOARD_SECTION_ORDER, null) ?: return null
+        return raw.split(",").map { it.trim() }.filter { it.isNotEmpty() }.takeIf { it.isNotEmpty() }
+    }
+
+    fun saveDashboardSectionOrder(order: List<String>) {
+        try {
+            prefs.edit().putString(KEY_DASHBOARD_SECTION_ORDER, order.joinToString(",")).apply()
+        } catch (_: Exception) {
+            // Ignore write failure
+        }
+    }
+
     internal fun validateFreshForLocalDate(
         data: WeatherDashboardData?,
         referenceNow: ZonedDateTime? = null
@@ -436,6 +532,7 @@ class WeatherLocalDataSource(
         private const val KEY_DEVICE_WEATHER_TIMESTAMP = "device_weather_timestamp"
         private const val KEY_SAVED_LOCATIONS = "saved_locations_json"
         private const val KEY_ACTIVE_CUSTOM_LOCATION = "active_custom_location_json"
-        private const val MAX_CACHED_LOCATIONS = 8
+        private const val KEY_DASHBOARD_SECTION_ORDER = "dashboard_section_order"
+        private const val MAX_CACHED_LOCATIONS = 16
     }
 }

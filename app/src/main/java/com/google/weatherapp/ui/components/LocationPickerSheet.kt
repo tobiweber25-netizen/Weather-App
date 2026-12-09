@@ -12,6 +12,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.LocationCity
 import androidx.compose.material.icons.filled.MyLocation
@@ -22,10 +23,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
+import com.google.weatherapp.data.local.OfflineForecastProjector
 import com.google.weatherapp.data.model.SavedLocation
 import com.google.weatherapp.data.repository.LocationSearchEngine
 import com.google.weatherapp.theme.*
 import com.google.weatherapp.ui.LocationSearchState
+import com.google.weatherapp.ui.WeatherViewModel
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -33,6 +36,9 @@ fun LocationPickerSheet(
     savedLocations: List<SavedLocation>,
     selectedCustomLocation: SavedLocation?,
     searchState: LocationSearchState,
+    isDownloadingOfflinePack: Boolean = false,
+    cachedPageTimestamps: Map<String, Long> = emptyMap(),
+    onDownloadOfflinePack: (() -> Unit)? = null,
     onSearchQueryChanged: (String) -> Unit,
     onSelectLocation: (SavedLocation?) -> Unit,
     onRemoveSavedLocation: (SavedLocation) -> Unit,
@@ -245,9 +251,15 @@ fun LocationPickerSheet(
                 } else {
                     // Current GPS Option
                     item {
+                        val gpsSavedTs = cachedPageTimestamps[WeatherViewModel.PAGE_KEY_GPS]
+                        val gpsSub = if (gpsSavedTs != null && gpsSavedTs > 0L) {
+                            "Live GPS · Saved offline (${OfflineForecastProjector.formatOfflineAgeLabel(gpsSavedTs)})"
+                        } else {
+                            "Live GPS coordinates"
+                        }
                         LocationRowCard(
                             title = "Current Location",
-                            subtitle = "Live GPS coordinates",
+                            subtitle = gpsSub,
                             isSelected = selectedCustomLocation == null,
                             isGps = true,
                             cardBg = cardBg,
@@ -255,6 +267,49 @@ fun LocationPickerSheet(
                             onClick = { onSelectLocation(null) },
                             onDelete = null
                         )
+                    }
+
+                    if (onDownloadOfflinePack != null) {
+                        item {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(CornerTokens.Large))
+                                    .background(cardBg)
+                                    .border(BorderTokens.Hairline, cardBorder, RoundedCornerShape(CornerTokens.Large))
+                                    .clickable(enabled = !isDownloadingOfflinePack, onClick = onDownloadOfflinePack)
+                                    .padding(horizontal = SpacingTokens.Base, vertical = SpacingTokens.Medium),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(SpacingTokens.Medium)
+                            ) {
+                                if (isDownloadingOfflinePack) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(IconSizeTokens.Small),
+                                        strokeWidth = BorderTokens.Thick
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Default.CloudDownload,
+                                        contentDescription = "Save all places for offline use",
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(IconSizeTokens.Medium)
+                                    )
+                                }
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = if (isDownloadingOfflinePack) "Saving offline forecasts..." else "Save All Places for Offline",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                    Text(
+                                        text = "Downloads 10-day & hourly weather for your location and all saved stops before heading off-grid",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
                     }
 
                     if (savedLocations.isNotEmpty()) {
@@ -272,11 +327,18 @@ fun LocationPickerSheet(
                         ) { city ->
                             val isSelected = selectedCustomLocation != null &&
                                 LocationSearchEngine.isSamePlace(selectedCustomLocation, city)
+                            val savedTs = cachedPageTimestamps[WeatherViewModel.pageKeyFor(city)]
+                            val baseSubtitle = city.displaySubtitle.ifBlank {
+                                LocationSearchEngine.formatCoordinates(city.latitude, city.longitude)
+                            }
+                            val fullSubtitle = if (savedTs != null && savedTs > 0L) {
+                                "$baseSubtitle · Offline ready (${OfflineForecastProjector.formatOfflineAgeLabel(savedTs)})"
+                            } else {
+                                baseSubtitle
+                            }
                             LocationRowCard(
                                 title = city.name,
-                                subtitle = city.displaySubtitle.ifBlank {
-                                    LocationSearchEngine.formatCoordinates(city.latitude, city.longitude)
-                                },
+                                subtitle = fullSubtitle,
                                 isSelected = isSelected,
                                 isGps = false,
                                 cardBg = cardBg,
