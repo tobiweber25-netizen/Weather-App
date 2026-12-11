@@ -312,6 +312,23 @@ class OfflineModeAndNotificationsTest {
             alert = projectedGps.alert
         )
         assertTrue(offlineNote.contains("Windhoek") && offlineNote.contains("38°C"))
+        assertFalse(offlineNote.contains("saved forecast", ignoreCase = true))
+        assertFalse(offlineNote.contains("saved offline forecast", ignoreCase = true))
+
+        // Alert-backed Almanac Note reads naturally without "in the saved forecast" or ALL CAPS shouting
+        val stormAlert = projectedGps.alert.copy(
+            riskLevel = SeverityRiskLevel.MODERATE,
+            title = "ISOLATED THUNDERSTORM RISK",
+            isVisible = true
+        )
+        val alertNote = AiWeatherStoryService().buildOfflineStory(
+            hero = projectedGps.hero.copy(highDegrees = 26, lowDegrees = 14, tempDegrees = 21, feelsLikeDegrees = 21),
+            telemetry = projectedGps.telemetry.copy(windSpeedKmH = 10, maxUvIndex = 4, precipitationMm = 0.0, humidityPercent = 45),
+            alert = stormAlert
+        )
+        assertTrue(alertNote.startsWith("Isolated thunderstorm risk for Windhoek today,"))
+        assertFalse(alertNote.contains("saved forecast", ignoreCase = true))
+        assertFalse(alertNote.contains("saved offline forecast", ignoreCase = true))
     }
 
     private class FakeSharedPreferences : SharedPreferences {

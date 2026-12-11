@@ -100,8 +100,19 @@ class AiWeatherStoryService {
     ): String {
         val cond = hero.conditionText.lowercase()
         val firstSentence = when {
-            alert != null && alert.isVisible && alert.riskLevel != SeverityRiskLevel.LOW ->
-                "${alert.title} in the saved forecast for ${hero.locationName}, with temperatures ranging from ${hero.lowDegrees}°C to ${hero.highDegrees}°C."
+            alert != null && alert.isVisible && alert.riskLevel != SeverityRiskLevel.LOW -> {
+                val rawTitle = alert.title.trim()
+                val formattedAlert = if (rawTitle.any { it.isLetter() } && rawTitle == rawTitle.uppercase()) {
+                    rawTitle.lowercase().replaceFirstChar { it.uppercase() }
+                } else {
+                    rawTitle
+                }
+                if (formattedAlert.endsWith(" nearby", ignoreCase = true)) {
+                    "${formattedAlert.dropLast(7)} near ${hero.locationName}, with temperatures between ${hero.lowDegrees}°C and ${hero.highDegrees}°C."
+                } else {
+                    "$formattedAlert for ${hero.locationName} today, with temperatures between ${hero.lowDegrees}°C and ${hero.highDegrees}°C."
+                }
+            }
             hero.highDegrees >= 35 ->
                 "Very hot conditions ahead in ${hero.locationName}, climbing to ${hero.highDegrees}°C with ${cond} skies."
             hero.lowDegrees <= 2 ->
@@ -120,8 +131,16 @@ class AiWeatherStoryService {
                 "Around ${telemetry?.precipitationMm} mm of precipitation is expected today."
             hero.highDegrees >= 35 ->
                 "Carry extra water and keep to shade during peak afternoon heat."
+            (telemetry?.humidityPercent ?: -1) >= 75 ->
+                "Humidity sits near ${telemetry?.humidityPercent}%, making the air feel heavier."
+            kotlin.math.abs(hero.feelsLikeDegrees - hero.tempDegrees) >= 3 ->
+                "It feels closer to ${hero.feelsLikeDegrees}°C outside right now."
+            (telemetry?.windSpeedKmH ?: 0) >= 15 ->
+                "Light winds around ${telemetry?.windSpeedKmH} km/h keep the air moving."
+            hero.isDaytime ->
+                "Winds stay light and conditions look steady through the day."
             else ->
-                "Using your saved offline forecast — reconnect anytime for live radar and updates."
+                "Calm, settled conditions continue into the night."
         }
         return "$firstSentence $secondSentence"
     }
