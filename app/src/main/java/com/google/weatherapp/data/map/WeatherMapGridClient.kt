@@ -3,6 +3,8 @@ package com.google.weatherapp.data.map
 import com.google.gson.JsonArray
 import com.google.gson.JsonParser
 import com.google.weatherapp.data.api.ApiClient
+import com.google.weatherapp.data.api.await
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
@@ -101,7 +103,7 @@ class WeatherMapGridClient(
         val request = Request.Builder().url(url).build()
 
         try {
-            httpClient.newCall(request).execute().use { response ->
+            httpClient.newCall(request).await().use { response ->
                 if (response.code == 429) {
                     return@withContext WeatherGridFetchResult.RateLimited(
                         "Map weather limit reached — please wait a moment and retry."
@@ -132,6 +134,8 @@ class WeatherMapGridClient(
                 }
                 WeatherGridFetchResult.Success(composite, fromCache = false)
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Exception) {
             WeatherGridFetchResult.Failure(
                 "Unable to reach live weather servers. Check your connection."

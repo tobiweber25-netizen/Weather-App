@@ -31,8 +31,11 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import com.google.weatherapp.data.local.WeatherLocalDataSource
+import com.google.weatherapp.data.model.WeatherDashboardData
 import com.google.weatherapp.theme.*
 import com.google.weatherapp.ui.components.luminousGlass
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 class WidgetConfigActivity : ComponentActivity() {
 
@@ -96,8 +99,10 @@ private fun WidgetConfigScreen(
     val context = LocalContext.current
     var selectedStyle by remember { mutableStateOf(initialStyle) }
 
-    val cachedData = remember {
-        WeatherLocalDataSource(context).getLatestCachedWeatherIgnoringTtl()
+    val cachedData by produceState<WeatherDashboardData?>(initialValue = null, context) {
+        value = withContext(Dispatchers.IO) {
+            WeatherLocalDataSource(context).getLatestCachedWeatherIgnoringTtl()
+        }
     }
 
     val previewBitmap = remember(kind, selectedStyle, cachedData) {

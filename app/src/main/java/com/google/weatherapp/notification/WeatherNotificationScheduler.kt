@@ -24,6 +24,7 @@ import com.google.weatherapp.data.repository.WeatherMapper
 import com.google.weatherapp.data.repository.WeatherRepository
 import com.google.weatherapp.location.LocationClient
 import com.google.weatherapp.widget.WeatherWidgetUpdater
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -47,6 +48,7 @@ object WeatherNotificationScheduler {
     const val UNIQUE_WORK_MORNING = "weather_work_morning"
     const val UNIQUE_WORK_EVENING = "weather_work_evening"
     const val UNIQUE_WORK_PERIODIC = "weather_work_periodic"
+    const val UNIQUE_WORK_BACKGROUND_SYNC = "weather_work_background_sync"
 
     enum class AlarmScheduleStrategy {
         SET_EXACT_AND_ALLOW_WHILE_IDLE,
@@ -212,10 +214,15 @@ object WeatherNotificationScheduler {
 
         // Do not gate the periodic watchdog/catch-up on NetworkType.CONNECTED:
         // Doze/offline states would otherwise block ensureAlarmsScheduled() and catch-up delivery.
+        val constraints = Constraints.Builder()
+            .setRequiresBatteryNotLow(true)
+            .build()
+
         val periodicWork = PeriodicWorkRequestBuilder<WeatherNotificationWorker>(
-            15, TimeUnit.MINUTES,
-            5, TimeUnit.MINUTES
+            30, TimeUnit.MINUTES,
+            10, TimeUnit.MINUTES
         )
+            .setConstraints(constraints)
             .setInputData(workDataOf(WeatherNotificationWorker.KEY_NOTIFICATION_TYPE to WeatherNotificationWorker.TYPE_PERIODIC_CHECK))
             .addTag(UNIQUE_WORK_PERIODIC)
             .build()
@@ -223,7 +230,7 @@ object WeatherNotificationScheduler {
         try {
             WorkManager.getInstance(appContext).enqueueUniquePeriodicWork(
                 UNIQUE_WORK_PERIODIC,
-                ExistingPeriodicWorkPolicy.UPDATE,
+                ExistingPeriodicWorkPolicy.KEEP,
                 periodicWork
             )
         } catch (_: Exception) {
@@ -284,7 +291,11 @@ object WeatherNotificationScheduler {
             .build()
 
         try {
-            WorkManager.getInstance(appContext).enqueue(workRequest)
+            WorkManager.getInstance(appContext).enqueueUniqueWork(
+                UNIQUE_WORK_BACKGROUND_SYNC,
+                ExistingWorkPolicy.KEEP,
+                workRequest
+            )
         } catch (_: Exception) {
             // Ignore
         }
@@ -297,6 +308,7 @@ object WeatherNotificationScheduler {
             workManager.cancelUniqueWork(UNIQUE_WORK_MORNING)
             workManager.cancelUniqueWork(UNIQUE_WORK_EVENING)
             workManager.cancelUniqueWork(UNIQUE_WORK_PERIODIC)
+            workManager.cancelUniqueWork(UNIQUE_WORK_BACKGROUND_SYNC)
         } catch (_: Throwable) {
             // Ignore
         }
@@ -638,6 +650,8 @@ object WeatherNotificationScheduler {
                 resolvedLocationName = coords.locationName,
                 altitude = coords.altitude
             ).also { local.saveDeviceWeather(it) }
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Exception) {
             local.getDeviceWeather()
         }

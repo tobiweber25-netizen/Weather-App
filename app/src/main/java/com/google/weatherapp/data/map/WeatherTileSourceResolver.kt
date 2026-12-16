@@ -4,7 +4,9 @@ import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import com.google.weatherapp.data.api.ApiClient
+import com.google.weatherapp.data.api.await
 import com.google.weatherapp.theme.*
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
@@ -494,11 +496,13 @@ object WeatherTileSourceResolver {
             }
             val parsed = try {
                 val req = Request.Builder().url(RAINVIEWER_MAPS_API_URL).build()
-                styleHttpClient.newCall(req).execute().use { resp ->
+                styleHttpClient.newCall(req).await().use { resp ->
                     if (!resp.isSuccessful) return@use emptyList()
                     val body = resp.body?.string() ?: return@use emptyList()
                     parseRainViewerFrames(body)
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (_: Exception) {
                 emptyList()
             }
@@ -526,7 +530,7 @@ object WeatherTileSourceResolver {
             }
             val fetched = try {
                 val req = Request.Builder().url(OPENFREEMAP_FIORD_STYLE_URL).build()
-                styleHttpClient.newCall(req).execute().use { resp ->
+                styleHttpClient.newCall(req).await().use { resp ->
                     if (!resp.isSuccessful) return@use null
                     val body = resp.body?.string()?.trim()
                     if (body != null && body.startsWith("{") && body.contains("\"layers\"")) {
@@ -535,6 +539,8 @@ object WeatherTileSourceResolver {
                         null
                     }
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (_: Exception) {
                 null
             }

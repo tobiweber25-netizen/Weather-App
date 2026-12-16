@@ -3,6 +3,7 @@ package com.google.weatherapp.data.api
 import android.graphics.BitmapFactory
 import com.google.gson.JsonParser
 import com.google.weatherapp.data.model.LiveSatelliteStormObservation
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -88,7 +89,7 @@ class EumetsatLiveStormClient(
         fresh
     }
 
-    private fun fetchLightningProximity(latitude: Double, longitude: Double): LightningProbeResult? {
+    private suspend fun fetchLightningProximity(latitude: Double, longitude: Double): LightningProbeResult? {
         val bbox = buildRadiusBboxEpsg3857(latitude, longitude, LIGHTNING_SCAN_RADIUS_KM)
         val url = "$EUMETSAT_WMS_BASE?service=WMS&version=1.1.1&request=GetMap" +
             "&layers=mtg_fd:li_afa&styles=&bbox=$bbox" +
@@ -107,7 +108,7 @@ class EumetsatLiveStormClient(
         }
     }
 
-    private fun fetchDevelopingStormCell(latitude: Double, longitude: Double): RdtStormCell? {
+    private suspend fun fetchDevelopingStormCell(latitude: Double, longitude: Double): RdtStormCell? {
         val bbox = buildRadiusBboxEpsg3857(latitude, longitude, RDT_QUERY_RADIUS_KM)
         val url = "$EUMETSAT_WMS_BASE?service=WMS&version=1.1.1&request=GetFeatureInfo" +
             "&layers=msg_fes:rdt&query_layers=msg_fes:rdt&styles=&bbox=$bbox" +
@@ -117,7 +118,7 @@ class EumetsatLiveStormClient(
         return parseRdtFeatureInfo(body)
     }
 
-    private fun fetchObservedRainRate(latitude: Double, longitude: Double): SatelliteRainReading? {
+    private suspend fun fetchObservedRainRate(latitude: Double, longitude: Double): SatelliteRainReading? {
         val bbox = buildRadiusBboxEpsg3857(latitude, longitude, RAIN_QUERY_RADIUS_KM)
         val url = "$EUMETSAT_WMS_BASE?service=WMS&version=1.1.1&request=GetFeatureInfo" +
             "&layers=mtg_fd:h40b&query_layers=mtg_fd:h40b&styles=&bbox=$bbox" +
@@ -127,22 +128,26 @@ class EumetsatLiveStormClient(
         return parseH40bRainFeatureInfo(body)
     }
 
-    private fun fetchBytes(url: String): ByteArray? = try {
+    private suspend fun fetchBytes(url: String): ByteArray? = try {
         val req = Request.Builder().url(url).build()
-        httpClient.newCall(req).execute().use { resp ->
+        httpClient.newCall(req).await().use { resp ->
             if (!resp.isSuccessful) return null
             resp.body?.bytes()
         }
+    } catch (e: CancellationException) {
+        throw e
     } catch (_: Exception) {
         null
     }
 
-    private fun fetchText(url: String): String? = try {
+    private suspend fun fetchText(url: String): String? = try {
         val req = Request.Builder().url(url).build()
-        httpClient.newCall(req).execute().use { resp ->
+        httpClient.newCall(req).await().use { resp ->
             if (!resp.isSuccessful) return null
             resp.body?.string()
         }
+    } catch (e: CancellationException) {
+        throw e
     } catch (_: Exception) {
         null
     }

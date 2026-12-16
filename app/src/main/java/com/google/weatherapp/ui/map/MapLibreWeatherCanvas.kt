@@ -1,5 +1,7 @@
 package com.google.weatherapp.ui.map
 
+import android.content.ComponentCallbacks2
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.PointF
 import android.util.Log
@@ -184,6 +186,23 @@ fun MapLibreWeatherCanvas(
         }
         mapView.addOnDidFailLoadingMapListener(failListener)
 
+        val appContext = context.applicationContext
+        val memoryCallbacks = object : ComponentCallbacks2 {
+            override fun onConfigurationChanged(newConfig: Configuration) = Unit
+
+            override fun onLowMemory() {
+                if (!isDestroyed) mapView.onLowMemory()
+            }
+
+            @Suppress("DEPRECATION")
+            override fun onTrimMemory(level: Int) {
+                if (!isDestroyed && level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+                    mapView.onLowMemory()
+                }
+            }
+        }
+        appContext.registerComponentCallbacks(memoryCallbacks)
+
         val observer = LifecycleEventObserver { _, event ->
             if (isDestroyed) return@LifecycleEventObserver
             when (event) {
@@ -200,16 +219,24 @@ fun MapLibreWeatherCanvas(
                         mapView.onResume()
                         isResumed = true
                     }
+                    windOverlayView.setLifecycleActive(true)
                 }
-                Lifecycle.Event.ON_PAUSE -> if (isResumed) {
-                    mapView.onPause()
-                    isResumed = false
+                Lifecycle.Event.ON_PAUSE -> {
+                    windOverlayView.setLifecycleActive(false)
+                    if (isResumed) {
+                        mapView.onPause()
+                        isResumed = false
+                    }
                 }
-                Lifecycle.Event.ON_STOP -> if (isStarted) {
-                    mapView.onStop()
-                    isStarted = false
+                Lifecycle.Event.ON_STOP -> {
+                    windOverlayView.setLifecycleActive(false)
+                    if (isStarted) {
+                        mapView.onStop()
+                        isStarted = false
+                    }
                 }
                 Lifecycle.Event.ON_DESTROY -> {
+                    windOverlayView.setLifecycleActive(false)
                     if (isResumed) {
                         mapView.onPause()
                         isResumed = false
@@ -256,6 +283,8 @@ fun MapLibreWeatherCanvas(
         }
 
         onDispose {
+            windOverlayView.setLifecycleActive(false)
+            appContext.unregisterComponentCallbacks(memoryCallbacks)
             mapView.removeOnDidFailLoadingMapListener(failListener)
             lifecycleOwner.lifecycle.removeObserver(observer)
             if (!isDestroyed) {

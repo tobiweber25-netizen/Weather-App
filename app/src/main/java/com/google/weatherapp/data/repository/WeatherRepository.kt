@@ -18,9 +18,9 @@ class WeatherRepository(
     private val airQualityService: OpenMeteoAirQualityService = ApiClient.openMeteoAirQualityService,
     private val geocodingService: OpenMeteoGeocodingService = ApiClient.openMeteoGeocodingService,
     private val photonGeocodingService: PhotonGeocodingService = ApiClient.photonGeocodingService,
-    private val sawsAlertClient: SawsAlertClient = SawsAlertClient(),
-    private val globalOfficialAlertClient: GlobalOfficialAlertClient = GlobalOfficialAlertClient(),
-    private val eumetsatLiveStormClient: EumetsatLiveStormClient = EumetsatLiveStormClient(),
+    private val sawsAlertClient: SawsAlertClient = ApiClient.sawsAlertClient,
+    private val globalOfficialAlertClient: GlobalOfficialAlertClient = ApiClient.globalOfficialAlertClient,
+    private val eumetsatLiveStormClient: EumetsatLiveStormClient = ApiClient.eumetsatLiveStormClient,
     private val apiKey: String = BuildConfig.GOOGLE_WEATHER_API_KEY,
     private val localDataSource: WeatherLocalDataSource? = null
 ) {

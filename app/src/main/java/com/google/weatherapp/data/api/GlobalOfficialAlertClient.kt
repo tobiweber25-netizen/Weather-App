@@ -5,6 +5,7 @@ import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import com.google.weatherapp.data.model.OfficialWeatherAlert
 import com.google.weatherapp.data.model.SeverityRiskLevel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
@@ -43,7 +44,7 @@ class GlobalOfficialAlertClient(
             .sortedByDescending { it.severity.ordinal }
     }
 
-    private fun fetchUsNwsAlerts(
+    private suspend fun fetchUsNwsAlerts(
         latitude: Double,
         longitude: Double,
         zoneId: ZoneId?,
@@ -59,7 +60,7 @@ class GlobalOfficialAlertClient(
         return parseNwsGeoJson(body, zoneId ?: ZoneId.systemDefault(), now)
     }
 
-    private fun fetchCanadaEcccAlerts(
+    private suspend fun fetchCanadaEcccAlerts(
         latitude: Double,
         longitude: Double,
         zoneId: ZoneId?,
@@ -79,16 +80,18 @@ class GlobalOfficialAlertClient(
         return parseEcccGeoJson(body, latitude, longitude, zoneId ?: ZoneId.systemDefault(), now)
     }
 
-    private fun fetchJson(url: String, accept: String): String? = try {
+    private suspend fun fetchJson(url: String, accept: String): String? = try {
         val request = Request.Builder()
             .url(url)
             .header("Accept", accept)
             .header("User-Agent", "AlmanacWeatherApp/1.0 (Android)")
             .build()
-        httpClient.newCall(request).execute().use { response ->
+        httpClient.newCall(request).await().use { response ->
             if (!response.isSuccessful) return null
             response.body?.string()
         }
+    } catch (e: CancellationException) {
+        throw e
     } catch (_: Exception) {
         null
     }

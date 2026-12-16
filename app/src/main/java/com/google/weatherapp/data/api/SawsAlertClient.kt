@@ -2,6 +2,7 @@ package com.google.weatherapp.data.api
 
 import com.google.weatherapp.data.model.OfficialWeatherAlert
 import com.google.weatherapp.data.model.SeverityRiskLevel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -63,7 +64,7 @@ class SawsAlertClient(
             .sortedByDescending { it.severity.ordinal }
     }
 
-    private fun fetchTextCachedRss(nowMs: Long): String? {
+    private suspend fun fetchTextCachedRss(nowMs: Long): String? {
         val existing = cachedRssXml
         if (existing != null && (nowMs - cachedRssAtMs) in 0..CACHE_TTL_MS) {
             return existing
@@ -74,7 +75,7 @@ class SawsAlertClient(
         return fetched
     }
 
-    private fun fetchTextCachedCap(url: String, nowMs: Long): String? {
+    private suspend fun fetchTextCachedCap(url: String, nowMs: Long): String? {
         synchronized(capXmlCache) {
             val cached = capXmlCache[url]
             if (cached != null && (nowMs - cached.fetchedAtMs) in 0..CACHE_TTL_MS) {
@@ -89,15 +90,17 @@ class SawsAlertClient(
         return fetched
     }
 
-    private fun fetchUrl(url: String): String? = try {
+    private suspend fun fetchUrl(url: String): String? = try {
         val request = Request.Builder()
             .url(url)
             .header("User-Agent", "AlmanacWeatherApp/1.0")
             .build()
-        httpClient.newCall(request).execute().use { response ->
+        httpClient.newCall(request).await().use { response ->
             if (!response.isSuccessful) return null
             response.body?.string()
         }
+    } catch (e: CancellationException) {
+        throw e
     } catch (_: Exception) {
         null
     }

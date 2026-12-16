@@ -219,4 +219,116 @@ class WeatherCacheTest {
         assertEquals("High Uncertainty", loose.confidenceTier)
         assertTrue(loose.modelSpreadDegrees >= 3.0)
     }
+
+    @Test
+    fun testNetworkStatusHelperCaptivePortalRequiresValidatedCapability() {
+        assertFalse(
+            "Captive portal (INTERNET without VALIDATED) must be treated as offline",
+            com.google.weatherapp.data.local.NetworkStatusHelper.evaluateCapabilities(
+                hasInternet = true,
+                hasValidated = false
+            )
+        )
+        assertFalse(
+            com.google.weatherapp.data.local.NetworkStatusHelper.evaluateCapabilities(
+                hasInternet = false,
+                hasValidated = true
+            )
+        )
+        assertTrue(
+            com.google.weatherapp.data.local.NetworkStatusHelper.evaluateCapabilities(
+                hasInternet = true,
+                hasValidated = true
+            )
+        )
+    }
+
+    @Test
+    fun testWeatherLocalDataSourceFileCacheSharedLruAndClearCache() {
+        val tempCacheDir = java.nio.file.Files.createTempDirectory("weather_cache_test").toFile()
+        try {
+            val sharedPrefsMap = java.util.concurrent.ConcurrentHashMap<String, Any>()
+            val sharedPrefs = object : android.content.SharedPreferences {
+                override fun getAll(): MutableMap<String, *> = HashMap(sharedPrefsMap)
+                override fun getString(key: String?, defValue: String?): String? = sharedPrefsMap[key] as? String ?: defValue
+                override fun getStringSet(key: String?, defValues: MutableSet<String>?): MutableSet<String>? = defValues
+                override fun getInt(key: String?, defValue: Int): Int = sharedPrefsMap[key] as? Int ?: defValue
+                override fun getLong(key: String?, defValue: Long): Long = sharedPrefsMap[key] as? Long ?: defValue
+                override fun getFloat(key: String?, defValue: Float): Float = sharedPrefsMap[key] as? Float ?: defValue
+                override fun getBoolean(key: String?, defValue: Boolean): Boolean = sharedPrefsMap[key] as? Boolean ?: defValue
+                override fun contains(key: String?): Boolean = sharedPrefsMap.containsKey(key)
+                override fun edit(): android.content.SharedPreferences.Editor = object : android.content.SharedPreferences.Editor {
+                    private val updates = LinkedHashMap<String, Any?>()
+                    private var clearAll = false
+                    override fun putString(key: String?, value: String?) = apply { if (key != null) updates[key] = value }
+                    override fun putStringSet(key: String?, values: MutableSet<String>?) = apply { if (key != null) updates[key] = values }
+                    override fun putInt(key: String?, value: Int) = apply { if (key != null) updates[key] = value }
+                    override fun putLong(key: String?, value: Long) = apply { if (key != null) updates[key] = value }
+                    override fun putFloat(key: String?, value: Float) = apply { if (key != null) updates[key] = value }
+                    override fun putBoolean(key: String?, value: Boolean) = apply { if (key != null) updates[key] = value }
+                    override fun remove(key: String?) = apply { if (key != null) updates[key] = null }
+                    override fun clear() = apply { clearAll = true }
+                    override fun commit(): Boolean { apply(); return true }
+                    override fun apply() {
+                        if (clearAll) sharedPrefsMap.clear()
+                        updates.forEach { (k, v) -> if (v == null) sharedPrefsMap.remove(k) else sharedPrefsMap[k] = v }
+                    }
+                }
+                override fun registerOnSharedPreferenceChangeListener(listener: android.content.SharedPreferences.OnSharedPreferenceChangeListener?) {}
+                override fun unregisterOnSharedPreferenceChangeListener(listener: android.content.SharedPreferences.OnSharedPreferenceChangeListener?) {}
+            }
+
+            val context = object : android.content.ContextWrapper(null) {
+                override fun getApplicationContext(): android.content.Context = this
+                override fun getCacheDir(): java.io.File = tempCacheDir
+                override fun getSharedPreferences(name: String?, mode: Int): android.content.SharedPreferences = sharedPrefs
+            }
+
+            val today = java.time.LocalDate.now(java.time.ZoneId.of("Europe/London"))
+            val todayStr = "${today.monthValue}/${today.dayOfMonth}"
+            val london = SavedLocation("London", "England", "United Kingdom", 51.5074, -0.1278, timezone = "Europe/London")
+            val dashboard = WeatherDashboardData(
+                hero = HeroWeather(16, 15, 19, 11, "Clear", null, true, "London", SkyThemeType.CLEAR_DAY, lastUpdatedEpochMs = System.currentTimeMillis()),
+                alert = SevereAlertInfo(SeverityRiskLevel.LOW, 0, "", "", false),
+                hourlyList = emptyList(),
+                dailyList = listOf(DailyItem("Today", todayStr, 11, 19, 0, null, "Clear", "", "")),
+                telemetry = BentoTelemetry(10, "W", 15, 0.0, 2, "Low", 60, 8, 1016, "06:00", "18:00"),
+                timezone = "Europe/London",
+                latitude = london.latitude,
+                longitude = london.longitude
+            )
+
+            val instance1 = com.google.weatherapp.data.local.WeatherLocalDataSource(context)
+            instance1.saveWeather(dashboard, targetLocation = london, updateActiveSlot = true)
+            instance1.saveDeviceWeather(dashboard.copy(hero = dashboard.hero.copy(locationName = "GPS Spot")))
+
+            // Heavy JSON blobs must live in cacheDir/weather_cache, NOT in SharedPreferences
+            val cacheDir = instance1.weatherCacheDirectory()!!
+            assertTrue(cacheDir.exists())
+            val files = cacheDir.listFiles()?.map { it.name }.orEmpty()
+            assertTrue("Expected per-city loc_*.json file", files.any { it.startsWith("loc_") && it.endsWith(".json") })
+            assertTrue("Expected device_weather.json", "device_weather.json" in files)
+            assertNull(sharedPrefs.getString("cached_weather_location_map_json", null))
+            assertNull(sharedPrefs.getString("cached_weather_json", null))
+            assertNull(sharedPrefs.getString("device_weather_json", null))
+            assertNotNull(sharedPrefs.getString("cached_weather_location_index_json", null))
+
+            // Delete per-city disk file; a second WeatherLocalDataSource instance must still hit shared LRU
+            cacheDir.listFiles()?.filter { it.name.startsWith("loc_") }?.forEach { it.delete() }
+            val instance2 = com.google.weatherapp.data.local.WeatherLocalDataSource(context)
+            val fromSharedLru = instance2.getCachedWeatherForLocation(london)
+            assertNotNull("Second instance must share in-memory LRU cache", fromSharedLru)
+            assertEquals("London", fromSharedLru?.hero?.locationName)
+            assertEquals("GPS Spot", instance2.getDeviceWeather()?.hero?.locationName)
+
+            // clearCache() must remove all files, LRU entries, AND device weather
+            instance2.clearCache()
+            assertTrue(cacheDir.listFiles().isNullOrEmpty())
+            assertNull(instance2.getCachedWeatherForLocation(london))
+            assertNull(instance2.getDeviceWeather())
+            assertNull(instance2.getLatestCachedWeatherIgnoringTtl())
+        } finally {
+            tempCacheDir.deleteRecursively()
+        }
+    }
 }

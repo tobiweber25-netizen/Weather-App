@@ -1,5 +1,6 @@
 package com.google.weatherapp.update
 
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -8,21 +9,29 @@ import android.provider.Settings
 import androidx.core.content.FileProvider
 import com.google.gson.Gson
 import com.google.weatherapp.BuildConfig
+import com.google.weatherapp.data.api.ApiClient
+import com.google.weatherapp.data.api.await
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.IOException
+import java.net.URI
+import java.security.MessageDigest
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 class AppUpdateManager(private val context: Context) {
 
     private val httpClient: OkHttpClient by lazy {
-        OkHttpClient.Builder()
+        ApiClient.okHttpClient.newBuilder()
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(60, TimeUnit.SECONDS)
             .build()
@@ -58,7 +67,7 @@ class AppUpdateManager(private val context: Context) {
             .build()
 
         try {
-            httpClient.newCall(request).execute().use { response ->
+            httpClient.newCall(request).await().use { response ->
                 if (!response.isSuccessful) {
                     if (response.code == 401 || response.code == 403 || response.code == 429) {
                         return@withContext checkViaWebRedirect(owner, repo, currentVersion, forceUpdate)
@@ -113,7 +122,8 @@ class AppUpdateManager(private val context: Context) {
                     assetSize = apkAsset.size,
                     assetName = apkAsset.name,
                     tagName = tagName,
-                    isNewer = isNewer
+                    isNewer = isNewer,
+                    sha256 = null
                 )
             }
         } catch (e: CancellationException) {
@@ -127,7 +137,7 @@ class AppUpdateManager(private val context: Context) {
         }
     }
 
-    private fun checkViaMetadataAsset(
+    private suspend fun checkViaMetadataAsset(
         owner: String,
         repo: String,
         currentVersion: String,
@@ -141,7 +151,7 @@ class AppUpdateManager(private val context: Context) {
             .build()
 
         return try {
-            httpClient.newCall(request).execute().use { response ->
+            httpClient.newCall(request).await().use { response ->
                 if (!response.isSuccessful) return null
                 val bodyString = response.body?.string().orEmpty()
                 val metadata = parseOtaMetadata(bodyString, gson) ?: return null
@@ -152,6 +162,8 @@ class AppUpdateManager(private val context: Context) {
                     forceUpdate = forceUpdate
                 )
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Exception) {
             null
         }
@@ -159,12 +171,18 @@ class AppUpdateManager(private val context: Context) {
 
     suspend fun downloadApk(
         downloadUrl: String,
+        expectedSize: Long = 0L,
+        expectedSha256: String? = null,
         onProgress: (Float, Long, Long) -> Unit
     ): Result<File> = withContext(Dispatchers.IO) {
+        if (!isAllowedDownloadUrl(downloadUrl)) {
+            return@withContext Result.failure(SecurityException("Untrusted update download URL"))
+        }
         if (downloadUrl == MOCK_DOWNLOAD_URL) {
             return@withContext simulateApkDownload(onProgress)
         }
         val updatesDir = File(context.cacheDir, "updates").apply { if (!exists()) mkdirs() }
+        val partFile = File(updatesDir, "update.apk.part")
         val destinationFile = File(updatesDir, "update.apk")
         val call = httpClient.newCall(
             Request.Builder()
@@ -173,19 +191,32 @@ class AppUpdateManager(private val context: Context) {
                 .header("User-Agent", USER_AGENT)
                 .build()
         )
+        val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+            if (cause is CancellationException) {
+                runCatching { call.cancel() }
+            }
+        }
         try {
-            call.execute().use { response ->
+            if (partFile.exists()) partFile.delete()
+            call.await().use { response ->
+                val effectiveUrl = response.request.url.toString()
+                if (!isAllowedDownloadUrl(effectiveUrl)) {
+                    return@withContext Result.failure(SecurityException("Untrusted update redirect host"))
+                }
                 if (!response.isSuccessful) {
                     return@withContext Result.failure(Exception("Failed to download APK: HTTP ${response.code}"))
                 }
 
                 val body = response.body ?: return@withContext Result.failure(Exception("Response body is empty"))
-                val totalBytes = body.contentLength()
-
-                if (destinationFile.exists()) destinationFile.delete()
+                val contentLength = body.contentLength()
+                val effectiveTotal = when {
+                    expectedSize > 0L -> expectedSize
+                    contentLength > 0L -> contentLength
+                    else -> -1L
+                }
 
                 body.byteStream().use { inputStream ->
-                    FileOutputStream(destinationFile).use { outputStream ->
+                    FileOutputStream(partFile).use { outputStream ->
                         val buffer = ByteArray(8 * 1024)
                         var bytesRead: Int
                         var totalRead = 0L
@@ -196,27 +227,51 @@ class AppUpdateManager(private val context: Context) {
                             outputStream.write(buffer, 0, bytesRead)
                             totalRead += bytesRead
                             val nowMs = System.currentTimeMillis()
-                            if (nowMs - lastEmitMs >= 80L || (totalBytes > 0 && totalRead >= totalBytes)) {
+                            if (nowMs - lastEmitMs >= 80L || (effectiveTotal > 0 && totalRead >= effectiveTotal)) {
                                 lastEmitMs = nowMs
-                                val progress = if (totalBytes > 0) totalRead.toFloat() / totalBytes else 0f
-                                onProgress(progress, totalRead, totalBytes)
+                                val progress = if (effectiveTotal > 0) {
+                                    (totalRead.toFloat() / effectiveTotal).coerceIn(0f, 1f)
+                                } else {
+                                    0f
+                                }
+                                onProgress(progress, totalRead, effectiveTotal)
                             }
                         }
                         outputStream.flush()
-                        val finalProgress = if (totalBytes > 0) (totalRead.toFloat() / totalBytes).coerceIn(0f, 1f) else 1f
-                        onProgress(finalProgress, totalRead, totalBytes)
+                        if (contentLength > 0L && totalRead != contentLength) {
+                            throw IOException("Incomplete download: expected $contentLength bytes, got $totalRead")
+                        }
                     }
                 }
-
-                Result.success(destinationFile)
             }
-        } catch (e: CancellationException) {
-            call.cancel()
+
+            val verification = verifyDownloadedApk(
+                file = partFile,
+                expectedSize = expectedSize,
+                expectedSha256 = expectedSha256
+            )
+            if (verification.isFailure) {
+                runCatching { partFile.delete() }
+                return@withContext verification
+            }
+
             if (destinationFile.exists()) destinationFile.delete()
+            if (!partFile.renameTo(destinationFile)) {
+                partFile.copyTo(destinationFile, overwrite = true)
+                partFile.delete()
+            }
+            val finalBytes = destinationFile.length()
+            onProgress(1f, finalBytes, finalBytes)
+            Result.success(destinationFile)
+        } catch (e: CancellationException) {
+            runCatching { call.cancel() }
+            runCatching { partFile.delete() }
             throw e
         } catch (e: Exception) {
-            if (destinationFile.exists()) destinationFile.delete()
+            runCatching { partFile.delete() }
             Result.failure(e)
+        } finally {
+            cancelHandle?.dispose()
         }
     }
 
@@ -228,14 +283,22 @@ class AppUpdateManager(private val context: Context) {
         }
     }
 
-    fun openUnknownAppInstallSettings() {
+    fun openUnknownAppInstallSettings(): Boolean {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val intent = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES).apply {
                 data = Uri.parse("package:${context.packageName}")
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
-            context.startActivity(intent)
+            return try {
+                context.startActivity(intent)
+                true
+            } catch (_: ActivityNotFoundException) {
+                false
+            } catch (_: SecurityException) {
+                false
+            }
         }
+        return true
     }
 
     private suspend fun checkViaWebRedirect(
@@ -251,7 +314,7 @@ class AppUpdateManager(private val context: Context) {
                 .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36")
                 .build()
 
-            httpClient.newCall(request).execute().use { response ->
+            httpClient.newCall(request).await().use { response ->
                 val effectiveUrl = response.request.url.toString()
 
                 if (!effectiveUrl.contains("/releases/tag/")) {
@@ -284,9 +347,12 @@ class AppUpdateManager(private val context: Context) {
                     assetSize = 0L,
                     assetName = "weather-app-release.apk",
                     tagName = tagName,
-                    isNewer = isNewer
+                    isNewer = isNewer,
+                    sha256 = null
                 )
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             if (forceUpdate) {
                 createMockUpdateState(currentVersion)
@@ -296,15 +362,24 @@ class AppUpdateManager(private val context: Context) {
         }
     }
 
-    fun installApk(apkFile: File) {
-        val authority = "${context.packageName}.fileprovider"
-        val apkUri = FileProvider.getUriForFile(context, authority, apkFile)
-        val intent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(apkUri, "application/vnd.android.package-archive")
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    fun installApk(apkFile: File): Boolean {
+        return try {
+            val authority = "${context.packageName}.fileprovider"
+            val apkUri = FileProvider.getUriForFile(context, authority, apkFile)
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(apkUri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+            true
+        } catch (_: ActivityNotFoundException) {
+            false
+        } catch (_: SecurityException) {
+            false
+        } catch (_: IllegalArgumentException) {
+            false
         }
-        context.startActivity(intent)
     }
 
     internal fun createMockUpdateState(currentVersion: String): UpdateCheckState.UpdateAvailable {
@@ -316,16 +391,17 @@ class AppUpdateManager(private val context: Context) {
             releaseTitle = "Almanac OTA Test Build",
             releaseNotes = "Easter Egg OTA Simulation Mode.\n\n• Simulated APK download with live progress\n• Validates download UX, progress indicator, and PackageInstaller handoff.",
             downloadUrl = MOCK_DOWNLOAD_URL,
-            assetSize = apkSize
+            assetSize = apkSize,
+            sha256 = null
         )
     }
 
     private suspend fun simulateApkDownload(
         onProgress: (Float, Long, Long) -> Unit
     ): Result<File> = withContext(Dispatchers.IO) {
+        val updatesDir = File(context.cacheDir, "updates").apply { if (!exists()) mkdirs() }
+        val destinationFile = File(updatesDir, "update.apk")
         try {
-            val updatesDir = File(context.cacheDir, "updates").apply { if (!exists()) mkdirs() }
-            val destinationFile = File(updatesDir, "update.apk")
             if (destinationFile.exists()) destinationFile.delete()
 
             val baseApk = File(context.applicationInfo.sourceDir)
@@ -337,6 +413,7 @@ class AppUpdateManager(private val context: Context) {
                         var bytesRead: Int
                         var totalRead = 0L
                         while (input.read(buffer).also { bytesRead = it } != -1) {
+                            currentCoroutineContext().ensureActive()
                             output.write(buffer, 0, bytesRead)
                             totalRead += bytesRead
                             val progress = if (totalBytes > 0) totalRead.toFloat() / totalBytes else 0f
@@ -350,6 +427,7 @@ class AppUpdateManager(private val context: Context) {
                 val simulatedTotal = 14_242_447L
                 val steps = 25
                 for (i in 1..steps) {
+                    currentCoroutineContext().ensureActive()
                     kotlinx.coroutines.delay(40)
                     val progress = i.toFloat() / steps
                     val read = (progress * simulatedTotal).toLong()
@@ -359,8 +437,10 @@ class AppUpdateManager(private val context: Context) {
             }
             Result.success(destinationFile)
         } catch (e: CancellationException) {
+            runCatching { destinationFile.delete() }
             throw e
         } catch (e: Exception) {
+            runCatching { destinationFile.delete() }
             Result.failure(e)
         }
     }
@@ -369,6 +449,62 @@ class AppUpdateManager(private val context: Context) {
         const val MOCK_DOWNLOAD_URL = "mock://ota-test-package"
         const val OTA_METADATA_ASSET = "ota-metadata.json"
         private const val USER_AGENT = "WeatherApp-Android"
+
+        internal fun isAllowedDownloadUrl(url: String): Boolean {
+            if (url == MOCK_DOWNLOAD_URL) return true
+            return try {
+                val uri = URI(url)
+                if (!uri.scheme.equals("https", ignoreCase = true)) return false
+                if (!uri.userInfo.isNullOrEmpty()) return false
+                val host = uri.host?.lowercase(Locale.US) ?: return false
+                host == "github.com" ||
+                    host == "objects.githubusercontent.com" ||
+                    host == "release-assets.githubusercontent.com" ||
+                    host.endsWith(".githubusercontent.com")
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        internal fun computeSha256Hex(file: File): String {
+            val digest = MessageDigest.getInstance("SHA-256")
+            FileInputStream(file).use { input ->
+                val buffer = ByteArray(16 * 1024)
+                var read: Int
+                while (input.read(buffer).also { read = it } != -1) {
+                    digest.update(buffer, 0, read)
+                }
+            }
+            return digest.digest().joinToString("") { byte ->
+                String.format(Locale.US, "%02x", byte.toInt() and 0xFF)
+            }
+        }
+
+        internal fun verifyDownloadedApk(
+            file: File,
+            expectedSize: Long,
+            expectedSha256: String?
+        ): Result<File> {
+            if (!file.exists() || file.length() <= 0L) {
+                return Result.failure(IOException("Downloaded APK file is empty or missing"))
+            }
+            val actualSize = file.length()
+            if (expectedSize > 0L && actualSize != expectedSize) {
+                return Result.failure(
+                    IOException("Downloaded APK size mismatch: expected $expectedSize bytes, got $actualSize")
+                )
+            }
+            val trimmedSha = expectedSha256?.trim()?.takeIf { it.isNotEmpty() }
+            if (trimmedSha != null) {
+                val actualSha = computeSha256Hex(file)
+                if (!actualSha.equals(trimmedSha, ignoreCase = true)) {
+                    return Result.failure(
+                        SecurityException("Downloaded APK SHA-256 verification failed")
+                    )
+                }
+            }
+            return Result.success(file)
+        }
 
         internal fun parseOtaMetadata(json: String, gson: Gson = Gson()): OtaMetadata? {
             if (json.isBlank()) return null
@@ -403,7 +539,8 @@ class AppUpdateManager(private val context: Context) {
                 assetSize = metadata.apkSize,
                 assetName = (metadata.apkName as String?).orEmpty().ifBlank { "weather-app-release.apk" },
                 tagName = metadata.tagName,
-                isNewer = isNewer
+                isNewer = isNewer,
+                sha256 = metadata.sha256
             )
         }
 
@@ -416,7 +553,8 @@ class AppUpdateManager(private val context: Context) {
             assetSize: Long,
             assetName: String,
             tagName: String,
-            isNewer: Boolean
+            isNewer: Boolean,
+            sha256: String? = null
         ): UpdateCheckState.UpdateAvailable {
             val targetVersion = if (isNewer) remoteVersion else "$remoteVersion (OTA Test)"
             val title = if (isNewer) rawTitle else "$rawTitle [OTA Test]"
@@ -433,7 +571,8 @@ class AppUpdateManager(private val context: Context) {
                 releaseTitle = title,
                 releaseNotes = notes,
                 downloadUrl = downloadUrl,
-                assetSize = assetSize
+                assetSize = assetSize,
+                sha256 = sha256
             )
         }
 

@@ -73,6 +73,15 @@ class LocationClient(
             .apply()
     }
 
+    fun clearCachedCoordinates() {
+        prefs.edit()
+            .remove("last_lat")
+            .remove("last_lon")
+            .remove("last_altitude")
+            .remove("last_location_name")
+            .apply()
+    }
+
     fun hasLocationPermission(): Boolean {
         val fineGranted = ContextCompat.checkSelfPermission(
             context,

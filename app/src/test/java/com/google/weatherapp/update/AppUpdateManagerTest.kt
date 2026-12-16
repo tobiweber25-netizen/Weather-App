@@ -148,4 +148,81 @@ class AppUpdateManagerTest {
         assertTrue(state is UpdateCheckState.UpdateAvailable)
         assertEquals("1.0.9", (state as UpdateCheckState.UpdateAvailable).newVersion)
     }
+
+    @Test
+    fun testIsAllowedDownloadUrl_enforcesHttpsAndGitHubHosts() {
+        assertTrue(AppUpdateManager.isAllowedDownloadUrl(AppUpdateManager.MOCK_DOWNLOAD_URL))
+        assertTrue(
+            AppUpdateManager.isAllowedDownloadUrl(
+                "https://github.com/tobiweber25-netizen/Weather-App/releases/download/v1.0.17/weather-app-release.apk"
+            )
+        )
+        assertTrue(
+            AppUpdateManager.isAllowedDownloadUrl(
+                "https://objects.githubusercontent.com/github-production-release-asset/1234/app.apk"
+            )
+        )
+        assertTrue(
+            AppUpdateManager.isAllowedDownloadUrl(
+                "https://release-assets.githubusercontent.com/app.apk"
+            )
+        )
+
+        assertFalse(
+            AppUpdateManager.isAllowedDownloadUrl(
+                "http://github.com/tobiweber25-netizen/Weather-App/releases/download/v1.0.17/weather-app-release.apk"
+            )
+        )
+        assertFalse(AppUpdateManager.isAllowedDownloadUrl("https://evilgithub.com/app.apk"))
+        assertFalse(AppUpdateManager.isAllowedDownloadUrl("https://example.com/app.apk"))
+        assertFalse(AppUpdateManager.isAllowedDownloadUrl("https://user:pass@github.com/app.apk"))
+        assertFalse(AppUpdateManager.isAllowedDownloadUrl(""))
+    }
+
+    @Test
+    fun testParseOtaMetadataWithSha256AndVerifyDownloadedApk() {
+        val jsonWithSha = """
+            {
+              "version_name": "1.0.18",
+              "version_code": 19,
+              "tag_name": "v1.0.18",
+              "apk_size": 12,
+              "sha256": "a948904f2f0f479b8f8197694b30184b0d2ed1c1cd2a1ec0fb85d299a192a447",
+              "download_url": "https://github.com/tobiweber25-netizen/Weather-App/releases/download/v1.0.18/weather-app-release.apk"
+            }
+        """.trimIndent()
+        val parsed = AppUpdateManager.parseOtaMetadata(jsonWithSha)
+        assertNotNull(parsed)
+        assertEquals("a948904f2f0f479b8f8197694b30184b0d2ed1c1cd2a1ec0fb85d299a192a447", parsed?.sha256)
+
+        val evaluated = AppUpdateManager.evaluateMetadataUpdate(
+            metadata = parsed!!,
+            currentVersion = "1.0.17",
+            currentVersionCode = 18
+        ) as UpdateCheckState.UpdateAvailable
+        assertEquals(parsed.sha256, evaluated.sha256)
+
+        val tempFile = java.io.File.createTempFile("ota_verify_", ".apk")
+        try {
+            tempFile.writeText("hello world\n", Charsets.UTF_8)
+            val expectedSize = tempFile.length()
+            val expectedSha = AppUpdateManager.computeSha256Hex(tempFile)
+            assertEquals(64, expectedSha.length)
+
+            assertTrue(AppUpdateManager.verifyDownloadedApk(tempFile, expectedSize, expectedSha).isSuccess)
+            assertTrue(AppUpdateManager.verifyDownloadedApk(tempFile, expectedSize + 1, expectedSha).isFailure)
+            assertTrue(
+                AppUpdateManager.verifyDownloadedApk(
+                    tempFile,
+                    expectedSize,
+                    "0000000000000000000000000000000000000000000000000000000000000000"
+                ).isFailure
+            )
+
+            tempFile.writeBytes(ByteArray(0))
+            assertTrue(AppUpdateManager.verifyDownloadedApk(tempFile, 0L, null).isFailure)
+        } finally {
+            tempFile.delete()
+        }
+    }
 }

@@ -45,6 +45,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontWeight
 import androidx.lifecycle.compose.LifecycleResumeEffect
+import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.google.weatherapp.data.map.WeatherMapLayer
 import com.google.weatherapp.data.model.DailyItem
@@ -57,11 +58,6 @@ import com.google.weatherapp.theme.*
 import com.google.weatherapp.ui.components.*
 import com.google.weatherapp.ui.map.WeatherMapLaunchConfig
 import com.google.weatherapp.ui.map.WeatherMapScreen
-import com.google.weatherapp.update.AppUpdateManager
-import com.google.weatherapp.update.UpdateCheckState
-import com.google.weatherapp.update.UpdateDownloadState
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.launch
 import java.time.LocalTime
 import sh.calvin.reorderable.ReorderableItem
 import sh.calvin.reorderable.rememberReorderableLazyListState
@@ -84,6 +80,10 @@ fun WeatherScreen(
     val navigationEvent by viewModel.navigationEvent.collectAsStateWithLifecycle()
     val isDownloadingOfflinePack by viewModel.isDownloadingOfflinePack.collectAsStateWithLifecycle()
     val cachedPageTimestamps by viewModel.cachedPageTimestamps.collectAsStateWithLifecycle()
+    val updateCheckState by viewModel.updateCheckState.collectAsStateWithLifecycle()
+    val updateDownloadState by viewModel.updateDownloadState.collectAsStateWithLifecycle()
+    val showUpdateDialog by viewModel.showUpdateDialog.collectAsStateWithLifecycle()
+    val canInstallUnknownApps by viewModel.canInstallUnknownApps.collectAsStateWithLifecycle()
 
     val pages = remember(savedLocations) {
         listOf<SavedLocation?>(null) + savedLocations
@@ -106,7 +106,6 @@ fun WeatherScreen(
     var showMenu by remember { mutableStateOf(false) }
     var activeWeatherMapLaunch by remember { mutableStateOf<WeatherMapLaunchConfig?>(null) }
 
-    val coroutineScope = rememberCoroutineScope()
     val latestPages by rememberUpdatedState(pages)
     val latestNavigationEvent by rememberUpdatedState(navigationEvent)
     var isProgrammaticScroll by remember { mutableStateOf(false) }
@@ -173,18 +172,19 @@ fun WeatherScreen(
     LaunchedEffect(pagerState.settledPage, pages.size) {
         viewModel.prefetchAdjacentPages(pagerState.settledPage)
     }
-    val updateManager = remember { AppUpdateManager(context) }
-    var updateCheckState by remember { mutableStateOf<UpdateCheckState>(UpdateCheckState.Idle) }
-    var updateDownloadState by remember { mutableStateOf<UpdateDownloadState>(UpdateDownloadState.Idle) }
-    var showUpdateDialog by remember { mutableStateOf(false) }
-    var downloadedApkFile by remember { mutableStateOf<java.io.File?>(null) }
-    var downloadJob by remember { mutableStateOf<Job?>(null) }
-    var canInstallUnknownApps by remember { mutableStateOf(updateManager.canInstallUnknownApps()) }
     var easterEggTapCount by remember { mutableIntStateOf(0) }
     var lastEasterEggTapTime by remember { mutableLongStateOf(0L) }
 
-    LifecycleResumeEffect(Unit) {
-        canInstallUnknownApps = updateManager.canInstallUnknownApps()
+    LifecycleStartEffect(viewModel) {
+        viewModel.onAppForegrounded()
+        onStopOrDispose {
+            viewModel.onAppBackgrounded()
+        }
+    }
+
+    LifecycleResumeEffect(viewModel) {
+        viewModel.refreshInstallPermissionStatus()
+        viewModel.onAppResumed()
         onPauseOrDispose { }
     }
 
@@ -227,12 +227,8 @@ fun WeatherScreen(
         }
     }
 
-    LaunchedEffect(Unit) {
-        val result = updateManager.checkForUpdates(forceUpdate = false)
-        if (result is UpdateCheckState.UpdateAvailable && !showUpdateDialog) {
-            updateCheckState = result
-            showUpdateDialog = true
-        }
+    LaunchedEffect(viewModel) {
+        viewModel.checkForUpdatesSilentlyOnce()
     }
 
     var activeEffectOverride by remember { mutableStateOf<WeatherEffectType?>(null) }
@@ -497,12 +493,7 @@ fun WeatherScreen(
                                                     "OTA Update Test Mode Activated!",
                                                     Toast.LENGTH_SHORT
                                                 ).show()
-                                                showUpdateDialog = true
-                                                updateCheckState = UpdateCheckState.Checking
-                                                updateDownloadState = UpdateDownloadState.Idle
-                                                coroutineScope.launch {
-                                                    updateCheckState = updateManager.checkForUpdates(forceUpdate = true)
-                                                }
+                                                viewModel.checkForUpdatesManual(forceUpdate = true)
                                             }
                                         }
                                 ) {
@@ -577,7 +568,10 @@ fun WeatherScreen(
                                         modifier = Modifier
                                             .size(ComponentTokens.TopBarActionButtonSize)
                                             .luminousGlass(cornerRadius = CornerTokens.Pill)
-                                            .clickable { showLocationPicker = true }
+                                            .clickable {
+                                                viewModel.refreshCachedTimestamps()
+                                                showLocationPicker = true
+                                            }
                                     ) {
                                         Icon(
                                             imageVector = Icons.Default.LocationOn,
@@ -652,6 +646,7 @@ fun WeatherScreen(
                                                 },
                                                 onClick = {
                                                     showMenu = false
+                                                    viewModel.refreshCachedTimestamps()
                                                     showLocationPicker = true
                                                 }
                                             )
@@ -694,12 +689,7 @@ fun WeatherScreen(
                                                 },
                                                 onClick = {
                                                     showMenu = false
-                                                    showUpdateDialog = true
-                                                    updateCheckState = UpdateCheckState.Checking
-                                                    updateDownloadState = UpdateDownloadState.Idle
-                                                    coroutineScope.launch {
-                                                        updateCheckState = updateManager.checkForUpdates()
-                                                    }
+                                                    viewModel.checkForUpdatesManual(forceUpdate = false)
                                                 }
                                             )
                                         }
@@ -1012,42 +1002,28 @@ fun WeatherScreen(
                             checkState = updateCheckState,
                             downloadState = updateDownloadState,
                             canInstallUnknownApps = canInstallUnknownApps,
-                            onDismiss = {
-                                downloadJob?.cancel()
-                                downloadJob = null
-                                showUpdateDialog = false
-                                updateDownloadState = UpdateDownloadState.Idle
-                            },
-                            onForceUpdateCheck = {
-                                downloadJob?.cancel()
-                                downloadJob = null
-                                updateCheckState = UpdateCheckState.Checking
-                                updateDownloadState = UpdateDownloadState.Idle
-                                coroutineScope.launch {
-                                    updateCheckState = updateManager.checkForUpdates(forceUpdate = true)
-                                }
-                            },
-                            onStartDownload = { url ->
-                                downloadJob?.cancel()
-                                downloadJob = coroutineScope.launch {
-                                    updateDownloadState = UpdateDownloadState.Downloading(0f, 0L, 0L)
-                                    val result = updateManager.downloadApk(url) { progress, read, total ->
-                                        updateDownloadState = UpdateDownloadState.Downloading(progress, read, total)
-                                    }
-                                    result.onSuccess { file ->
-                                        downloadedApkFile = file
-                                        canInstallUnknownApps = updateManager.canInstallUnknownApps()
-                                        updateDownloadState = UpdateDownloadState.ReadyToInstall(file.absolutePath)
-                                    }.onFailure { err ->
-                                        updateDownloadState = UpdateDownloadState.Error(err.message ?: "Download failed")
-                                    }
-                                }
-                            },
+                            onDismiss = { viewModel.dismissUpdateDialog() },
+                            onForceUpdateCheck = { viewModel.checkForUpdatesManual(forceUpdate = true) },
+                            onRetryCheck = { viewModel.checkForUpdatesManual(forceUpdate = false) },
+                            onStartDownload = { url -> viewModel.startUpdateDownload(url) },
+                            onCancelDownload = { viewModel.cancelUpdateDownload() },
                             onRequestInstallPermission = {
-                                updateManager.openUnknownAppInstallSettings()
+                                if (!viewModel.openUnknownAppInstallSettings()) {
+                                    Toast.makeText(
+                                        context,
+                                        "Unable to open app install settings on this device.",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
                             },
                             onInstallApk = {
-                                downloadedApkFile?.let { updateManager.installApk(it) }
+                                if (!viewModel.installDownloadedApk()) {
+                                    Toast.makeText(
+                                        context,
+                                        "Unable to launch package installer.",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
                             }
                         )
                     }

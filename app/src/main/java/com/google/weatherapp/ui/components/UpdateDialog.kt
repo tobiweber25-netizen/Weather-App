@@ -23,6 +23,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.google.weatherapp.theme.*
 import com.google.weatherapp.update.UpdateCheckState
 import com.google.weatherapp.update.UpdateDownloadState
@@ -35,11 +36,20 @@ fun UpdateDialog(
     canInstallUnknownApps: Boolean,
     onDismiss: () -> Unit,
     onStartDownload: (String) -> Unit,
+    onCancelDownload: () -> Unit = onDismiss,
     onRequestInstallPermission: () -> Unit,
     onInstallApk: () -> Unit,
+    onRetryCheck: (() -> Unit)? = null,
     onForceUpdateCheck: (() -> Unit)? = null
 ) {
-    Dialog(onDismissRequest = onDismiss) {
+    val isDownloading = downloadState is UpdateDownloadState.Downloading
+    Dialog(
+        onDismissRequest = { if (!isDownloading) onDismiss() },
+        properties = DialogProperties(
+            dismissOnBackPress = !isDownloading,
+            dismissOnClickOutside = !isDownloading
+        )
+    ) {
         Surface(
             shape = RoundedCornerShape(CornerTokens.ExtraLarge),
             color = MaterialTheme.colorScheme.surface,
@@ -57,7 +67,10 @@ fun UpdateDialog(
             ) {
                 when {
                     downloadState is UpdateDownloadState.Downloading -> {
-                        DownloadingContent(downloadState = downloadState)
+                        DownloadingContent(
+                            downloadState = downloadState,
+                            onCancelDownload = onCancelDownload
+                        )
                     }
                     downloadState is UpdateDownloadState.ReadyToInstall -> {
                         ReadyToInstallContent(
@@ -67,10 +80,12 @@ fun UpdateDialog(
                         )
                     }
                     downloadState is UpdateDownloadState.Error -> {
+                        val retryUrl = (checkState as? UpdateCheckState.UpdateAvailable)?.downloadUrl
                         ErrorContent(
                             title = "Download Failed",
                             message = downloadState.message,
-                            onDismiss = onDismiss
+                            onDismiss = onDismiss,
+                            onRetry = retryUrl?.let { url -> { onStartDownload(url) } }
                         )
                     }
                     checkState is UpdateCheckState.Checking -> {
@@ -96,7 +111,8 @@ fun UpdateDialog(
                         ErrorContent(
                             title = "Update Check Failed",
                             message = checkState.message,
-                            onDismiss = onDismiss
+                            onDismiss = onDismiss,
+                            onRetry = onRetryCheck
                         )
                     }
                     else -> {
@@ -307,7 +323,10 @@ private fun UpdateAvailableContent(
 }
 
 @Composable
-private fun DownloadingContent(downloadState: UpdateDownloadState.Downloading) {
+private fun DownloadingContent(
+    downloadState: UpdateDownloadState.Downloading,
+    onCancelDownload: () -> Unit
+) {
     val progressPercent = (downloadState.progress * 100).toInt().coerceIn(0, 100)
     val downloadedMb = downloadState.downloadedBytes / (1024.0 * 1024.0)
     val totalMb = downloadState.totalBytes / (1024.0 * 1024.0)
@@ -356,6 +375,13 @@ private fun DownloadingContent(downloadState: UpdateDownloadState.Downloading) {
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
+        OutlinedButton(
+            onClick = onCancelDownload,
+            shape = RoundedCornerShape(CornerTokens.Pill),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text(text = "Cancel Download", style = MaterialTheme.typography.labelLarge)
+        }
     }
 }
 
@@ -410,7 +436,8 @@ private fun ReadyToInstallContent(
 private fun ErrorContent(
     title: String,
     message: String,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    onRetry: (() -> Unit)? = null
 ) {
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -434,12 +461,34 @@ private fun ErrorContent(
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
         Spacer(modifier = Modifier.height(SpacingTokens.Small))
-        Button(
-            onClick = onDismiss,
-            shape = RoundedCornerShape(CornerTokens.Pill),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Text(text = "Dismiss")
+        if (onRetry != null) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(SpacingTokens.Small)
+            ) {
+                OutlinedButton(
+                    onClick = onDismiss,
+                    shape = RoundedCornerShape(CornerTokens.Pill),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text(text = "Dismiss")
+                }
+                Button(
+                    onClick = onRetry,
+                    shape = RoundedCornerShape(CornerTokens.Pill),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text(text = "Retry")
+                }
+            }
+        } else {
+            Button(
+                onClick = onDismiss,
+                shape = RoundedCornerShape(CornerTokens.Pill),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(text = "Dismiss")
+            }
         }
     }
 }

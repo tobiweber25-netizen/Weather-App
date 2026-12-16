@@ -266,4 +266,22 @@ class WeatherNotificationSchedulerTest {
             )
         )
     }
+
+    @Test
+    fun testWorkerCreateForegroundInfo_returnsValidForegroundInfo() {
+        assertTrue(
+            "WeatherNotificationWorker must override getForegroundInfo() for Android 8-11 expedited jobs",
+            WeatherNotificationWorker::class.java.declaredMethods.any { it.name == "getForegroundInfo" }
+        )
+        val fakeContext = object : android.content.ContextWrapper(null) {
+            override fun getApplicationContext(): android.content.Context = this
+            override fun getPackageName(): String = "com.google.weatherapp"
+            override fun getSystemService(name: String): Any? = null
+        }
+        val info = WeatherNotificationWorker.createForegroundInfo(fakeContext) {
+            android.app.Notification()
+        }
+        assertEquals(WeatherNotificationWorker.FOREGROUND_NOTIFICATION_ID, info.notificationId)
+        org.junit.Assert.assertNotNull(info.notification)
+    }
 }

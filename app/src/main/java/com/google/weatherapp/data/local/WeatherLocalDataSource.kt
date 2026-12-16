@@ -7,6 +7,8 @@ import com.google.weatherapp.data.model.SavedLocation
 import com.google.weatherapp.data.model.WeatherDashboardData
 import com.google.weatherapp.data.repository.LocationSearchEngine
 import com.google.weatherapp.data.repository.WeatherMapper
+import java.io.File
+import java.security.MessageDigest
 import java.time.ZonedDateTime
 import java.util.Locale
 
@@ -14,14 +16,39 @@ class WeatherLocalDataSource(
     context: Context,
     private val gson: Gson = Gson()
 ) {
-    private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-    private var memoizedRawMapJson: String? = null
-    private var memoizedLocationMap: Map<String, CachedWeatherEntry> = emptyMap()
+    private val appContext: Context = context.applicationContext ?: context
+    private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val cacheDir: File? = runCatching {
+        appContext.cacheDir?.let { File(it, WEATHER_CACHE_DIR) }
+    }.getOrNull()
+    private val namespaceKey: String = runCatching {
+        cacheDir?.canonicalPath
+    }.getOrNull() ?: "prefs_${System.identityHashCode(prefs)}"
 
-    private data class CachedWeatherEntry(
+    private val namespace: CacheNamespaceState
+        get() = synchronized(NAMESPACES_LOCK) {
+            namespaces.getOrPut(namespaceKey) { CacheNamespaceState() }
+        }
+
+    internal data class CachedWeatherEntry(
         val timestampMs: Long,
         val data: WeatherDashboardData
     )
+
+    private class CacheNamespaceState {
+        val lock = Any()
+        val lru = object : LinkedHashMap<String, CachedWeatherEntry>(MAX_CACHED_LOCATIONS, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedWeatherEntry>?): Boolean {
+                return size > MAX_CACHED_LOCATIONS
+            }
+        }
+        var activeWeather: WeatherDashboardData? = null
+        var deviceWeather: CachedWeatherEntry? = null
+        var memoizedRawMapJson: String? = null
+        var memoizedLocationMap: Map<String, CachedWeatherEntry> = emptyMap()
+    }
+
+    internal fun weatherCacheDirectory(): File? = cacheDir
 
     fun getCachedWeather(
         maxAgeMs: Long = 30 * 60 * 1000L,
@@ -33,7 +60,7 @@ class WeatherLocalDataSource(
             getCachedWeatherForKey(expectedKey, maxAgeMs)?.let { return it }
         }
 
-        // Legacy single-slot fallback (strictly verified for location match, TTL, and local date)
+        // Active/legacy single-slot fallback (strictly verified for location match, TTL, and local date)
         val timestamp = prefs.getLong(KEY_CACHE_TIMESTAMP, 0L)
         val now = System.currentTimeMillis()
         if (timestamp == 0L || (now - timestamp) !in 0..maxAgeMs) {
@@ -45,13 +72,8 @@ class WeatherLocalDataSource(
         } else {
             if (cachedLoc == null || (!cachedLoc.startsWith("gps_") && cachedLoc != "gps")) return null
         }
-        val json = prefs.getString(KEY_CACHED_WEATHER, null) ?: return null
-        return try {
-            val data = gson.fromJson(json, WeatherDashboardData::class.java)
-            validateFreshForLocalDate(data)
-        } catch (_: Exception) {
-            null
-        }
+        val data = getLatestCachedWeatherIgnoringTtl() ?: return null
+        return validateFreshForLocalDate(data)
     }
 
     /**
@@ -70,8 +92,28 @@ class WeatherLocalDataSource(
 
     private fun getCachedWeatherForKey(key: String, maxAgeMs: Long): WeatherDashboardData? {
         val now = System.currentTimeMillis()
-        val entry = synchronized(CACHE_MAP_LOCK) {
-            loadLocationCacheMap()[key]
+        val ns = namespace
+        val entry = synchronized(ns.lock) {
+            if (cacheDir != null) {
+                ns.lru[key]?.let { return@synchronized it }
+                val index = loadIndexLocked(ns)
+                val ts = index[key]
+                if (ts != null && (ts == 0L || (now - ts) !in 0..maxAgeMs)) {
+                    return@synchronized null
+                }
+                val fromFile = readEntryFile(locFileFor(cacheDir, key))
+                if (fromFile != null) {
+                    ns.lru[key] = fromFile
+                    return@synchronized fromFile
+                }
+                val legacy = loadLegacyLocationCacheMapLocked(ns)[key]
+                if (legacy != null) {
+                    ns.lru[key] = legacy
+                }
+                legacy
+            } else {
+                loadLegacyLocationCacheMapLocked(ns)[key]
+            }
         } ?: return null
         if (entry.timestampMs == 0L || (now - entry.timestampMs) !in 0..maxAgeMs) {
             return null
@@ -80,13 +122,13 @@ class WeatherLocalDataSource(
     }
 
     /**
-     * Reads and validates all fresh location cache entries in a single JSON parse
-     * (used by ViewModel startup hydration off the main thread).
+     * Reads and validates all fresh location cache entries.
      */
     fun getAllCachedWeatherEntries(maxAgeMs: Long = 30 * 60 * 1000L): Map<String, WeatherDashboardData> {
         val now = System.currentTimeMillis()
-        val rawMap = synchronized(CACHE_MAP_LOCK) {
-            loadLocationCacheMap()
+        val ns = namespace
+        val rawMap = synchronized(ns.lock) {
+            loadAllEntriesLocked(ns)
         }
         if (rawMap.isEmpty()) return emptyMap()
         val result = LinkedHashMap<String, WeatherDashboardData>(rawMap.size)
@@ -110,8 +152,9 @@ class WeatherLocalDataSource(
         nowEpochMs: Long = System.currentTimeMillis(),
         freshMaxAgeMs: Long = 30 * 60 * 1000L
     ): Map<String, WeatherDashboardData> {
-        val rawMap = synchronized(CACHE_MAP_LOCK) {
-            loadLocationCacheMap()
+        val ns = namespace
+        val rawMap = synchronized(ns.lock) {
+            loadAllEntriesLocked(ns)
         }
         if (rawMap.isEmpty()) return emptyMap()
         val result = LinkedHashMap<String, WeatherDashboardData>(rawMap.size)
@@ -141,12 +184,19 @@ class WeatherLocalDataSource(
         gpsLongitude: Double? = null,
         nowEpochMs: Long = System.currentTimeMillis()
     ): WeatherDashboardData? {
-        val rawMap = synchronized(CACHE_MAP_LOCK) {
-            loadLocationCacheMap()
-        }
+        val ns = namespace
         val exactKey = locationKeyFor(location, gpsLatitude, gpsLongitude)
         if (exactKey != null) {
-            rawMap[exactKey]?.data?.let { data ->
+            val exactEntry = synchronized(ns.lock) {
+                if (cacheDir != null) {
+                    ns.lru[exactKey]
+                        ?: readEntryFile(locFileFor(cacheDir, exactKey))?.also { ns.lru[exactKey] = it }
+                        ?: loadLegacyLocationCacheMapLocked(ns)[exactKey]
+                } else {
+                    loadLegacyLocationCacheMapLocked(ns)[exactKey]
+                }
+            }
+            exactEntry?.data?.let { data ->
                 OfflineForecastProjector.projectForOfflineUse(data, nowEpochMs)?.let { return it }
             }
         }
@@ -156,6 +206,9 @@ class WeatherLocalDataSource(
                 OfflineForecastProjector.projectForOfflineUse(deviceData, nowEpochMs)?.let { return it }
             }
             // Fall back to the most recent cached GPS slot if available
+            val rawMap = synchronized(ns.lock) {
+                loadAllEntriesLocked(ns)
+            }
             val latestGps = rawMap.entries
                 .filter { it.key == "gps" || it.key.startsWith("gps_") }
                 .maxByOrNull { it.value.timestampMs }
@@ -168,13 +221,24 @@ class WeatherLocalDataSource(
     }
 
     fun getCachedTimestampsByKey(): Map<String, Long> {
-        val rawMap = synchronized(CACHE_MAP_LOCK) {
-            loadLocationCacheMap()
-        }
-        val result = LinkedHashMap<String, Long>(rawMap.size)
-        rawMap.forEach { (key, entry) ->
-            if (entry.timestampMs > 0L) {
-                result[key] = entry.timestampMs
+        val ns = namespace
+        val result = LinkedHashMap<String, Long>()
+        synchronized(ns.lock) {
+            if (cacheDir != null) {
+                val index = loadIndexLocked(ns)
+                if (index.isNotEmpty()) {
+                    index.forEach { (key, ts) ->
+                        if (ts > 0L) result[key] = ts
+                    }
+                } else {
+                    loadLegacyLocationCacheMapLocked(ns).forEach { (key, entry) ->
+                        if (entry.timestampMs > 0L) result[key] = entry.timestampMs
+                    }
+                }
+            } else {
+                loadLegacyLocationCacheMapLocked(ns).forEach { (key, entry) ->
+                    if (entry.timestampMs > 0L) result[key] = entry.timestampMs
+                }
             }
         }
         val deviceTs = prefs.getLong(KEY_DEVICE_WEATHER_TIMESTAMP, 0L)
@@ -226,9 +290,23 @@ class WeatherLocalDataSource(
     }
 
     fun getLatestCachedWeatherIgnoringTtl(): WeatherDashboardData? {
+        val ns = namespace
+        synchronized(ns.lock) {
+            if (cacheDir != null) {
+                ns.activeWeather?.let { return it }
+                readDataFile(activeWeatherFile(cacheDir))?.let {
+                    ns.activeWeather = it
+                    return it
+                }
+            }
+        }
         val json = prefs.getString(KEY_CACHED_WEATHER, null) ?: return null
         return try {
-            gson.fromJson(json, WeatherDashboardData::class.java)
+            gson.fromJson(json, WeatherDashboardData::class.java)?.also { parsed ->
+                if (cacheDir != null) {
+                    synchronized(ns.lock) { ns.activeWeather = parsed }
+                }
+            }
         } catch (_: Exception) {
             null
         }
@@ -247,8 +325,15 @@ class WeatherLocalDataSource(
             if (cachedLoc == expectedKey) {
                 getLatestCachedWeatherIgnoringTtl()
             } else {
-                synchronized(CACHE_MAP_LOCK) {
-                    loadLocationCacheMap()[expectedKey]?.data
+                val ns = namespace
+                synchronized(ns.lock) {
+                    if (cacheDir != null) {
+                        ns.lru[expectedKey]?.data
+                            ?: readEntryFile(locFileFor(cacheDir, expectedKey))?.also { ns.lru[expectedKey] = it }?.data
+                            ?: loadLegacyLocationCacheMapLocked(ns)[expectedKey]?.data
+                    } else {
+                        loadLegacyLocationCacheMapLocked(ns)[expectedKey]?.data
+                    }
                 } ?: if (cachedLoc == null) getLatestCachedWeatherIgnoringTtl() else null
             }
         } else {
@@ -262,9 +347,9 @@ class WeatherLocalDataSource(
     }
 
     /**
-     * Syncs the active widget/legacy cache slot (KEY_CACHED_WEATHER) when switching to an
+     * Syncs the active widget/legacy cache slot when switching to an
      * already-cached page without re-fetching, so widget redraws/resizes never revert to a prior city.
-     * Evaluates [shouldUpdate] inside [CACHE_MAP_LOCK] to prevent rapid-swipe race clobbering.
+     * Evaluates [shouldUpdate] inside [ns.lock] to prevent rapid-swipe race clobbering.
      */
     fun updateActiveCacheSlot(
         data: WeatherDashboardData,
@@ -281,17 +366,34 @@ class WeatherLocalDataSource(
                 if (lat != null && lon != null) gpsLocationKey(lat, lon) else "gps"
             }
 
-            synchronized(CACHE_MAP_LOCK) {
+            val ns = namespace
+            synchronized(ns.lock) {
                 if (!shouldUpdate()) return
-                val existingTimestamp = loadLocationCacheMap()[cacheKey]?.timestampMs
-                    ?.takeIf { it > 0L }
+                val existingTimestamp = if (cacheDir != null) {
+                    ns.lru[cacheKey]?.timestampMs
+                        ?: loadIndexLocked(ns)[cacheKey]
+                } else {
+                    loadLegacyLocationCacheMapLocked(ns)[cacheKey]?.timestampMs
+                }?.takeIf { it > 0L }
                     ?: data.hero.lastUpdatedEpochMs.takeIf { it > 0L }
                     ?: System.currentTimeMillis()
-                prefs.edit()
-                    .putString(KEY_CACHED_WEATHER, gson.toJson(data))
-                    .putLong(KEY_CACHE_TIMESTAMP, existingTimestamp)
-                    .putString(KEY_CACHE_LOCATION, cacheKey)
-                    .apply()
+
+                if (cacheDir != null) {
+                    ensureCacheDir(cacheDir)
+                    writeFileAtomic(activeWeatherFile(cacheDir), gson.toJson(data))
+                    ns.activeWeather = data
+                    prefs.edit()
+                        .remove(KEY_CACHED_WEATHER)
+                        .putLong(KEY_CACHE_TIMESTAMP, existingTimestamp)
+                        .putString(KEY_CACHE_LOCATION, cacheKey)
+                        .apply()
+                } else {
+                    prefs.edit()
+                        .putString(KEY_CACHED_WEATHER, gson.toJson(data))
+                        .putLong(KEY_CACHE_TIMESTAMP, existingTimestamp)
+                        .putString(KEY_CACHE_LOCATION, cacheKey)
+                        .apply()
+                }
             }
         } catch (_: Exception) {
             // Ignore cache write failure
@@ -315,37 +417,80 @@ class WeatherLocalDataSource(
             }
 
             val now = System.currentTimeMillis()
-            val singleDataJson = if (isGps || shouldUpdateActiveSlot()) gson.toJson(data) else null
-            synchronized(CACHE_MAP_LOCK) {
-                val updatedMap = loadLocationCacheMap().toMutableMap()
-                updatedMap[cacheKey] = CachedWeatherEntry(timestampMs = now, data = data)
-                // Retain the 8 most recently viewed places worldwide for fast swiping
-                while (updatedMap.size > MAX_CACHED_LOCATIONS) {
-                    val oldestKey = updatedMap.entries
-                        .filter { it.key != cacheKey }
-                        .minByOrNull { it.value.timestampMs }?.key ?: break
-                    updatedMap.remove(oldestKey)
-                }
+            val ns = namespace
+            val dir = cacheDir
+            if (dir != null) {
+                val entry = CachedWeatherEntry(timestampMs = now, data = data)
+                val entryJson = gson.toJson(entry)
+                val dataJson = if (isGps || shouldUpdateActiveSlot()) gson.toJson(data) else null
+                synchronized(ns.lock) {
+                    ensureCacheDir(dir)
+                    writeFileAtomic(locFileFor(dir, cacheKey), entryJson)
 
-                val mapJson = gson.toJson(updatedMap)
-                memoizedRawMapJson = mapJson
-                memoizedLocationMap = updatedMap
+                    val index = loadIndexLocked(ns).toMutableMap()
+                    index[cacheKey] = now
+                    while (index.size > MAX_CACHED_LOCATIONS) {
+                        val oldestKey = index.entries
+                            .filter { it.key != cacheKey }
+                            .minByOrNull { it.value }?.key ?: break
+                        index.remove(oldestKey)
+                        ns.lru.remove(oldestKey)
+                        runCatching { locFileFor(dir, oldestKey).delete() }
+                    }
+                    ns.lru[cacheKey] = entry
 
-                val editor = prefs.edit()
-                    .putString(KEY_LOCATION_CACHE_MAP, mapJson)
+                    val editor = prefs.edit()
+                        .putString(KEY_LOCATION_CACHE_INDEX, gson.toJson(index))
+                        .remove(KEY_LOCATION_CACHE_MAP)
+                        .remove(KEY_CACHED_WEATHER)
+                        .remove(KEY_DEVICE_WEATHER)
 
-                if (shouldUpdateActiveSlot()) {
-                    editor
-                        .putString(KEY_CACHED_WEATHER, singleDataJson ?: gson.toJson(data))
-                        .putLong(KEY_CACHE_TIMESTAMP, now)
-                        .putString(KEY_CACHE_LOCATION, cacheKey)
+                    if (shouldUpdateActiveSlot()) {
+                        writeFileAtomic(activeWeatherFile(dir), dataJson ?: gson.toJson(data))
+                        ns.activeWeather = data
+                        editor
+                            .putLong(KEY_CACHE_TIMESTAMP, now)
+                            .putString(KEY_CACHE_LOCATION, cacheKey)
+                    }
+                    if (isGps) {
+                        writeFileAtomic(deviceWeatherFile(dir), dataJson ?: gson.toJson(data))
+                        ns.deviceWeather = entry
+                        editor.putLong(KEY_DEVICE_WEATHER_TIMESTAMP, now)
+                    }
+                    editor.apply()
                 }
-                if (isGps) {
-                    editor
-                        .putString(KEY_DEVICE_WEATHER, singleDataJson ?: gson.toJson(data))
-                        .putLong(KEY_DEVICE_WEATHER_TIMESTAMP, now)
+            } else {
+                val singleDataJson = if (isGps || shouldUpdateActiveSlot()) gson.toJson(data) else null
+                synchronized(ns.lock) {
+                    val updatedMap = loadLegacyLocationCacheMapLocked(ns).toMutableMap()
+                    updatedMap[cacheKey] = CachedWeatherEntry(timestampMs = now, data = data)
+                    while (updatedMap.size > MAX_CACHED_LOCATIONS) {
+                        val oldestKey = updatedMap.entries
+                            .filter { it.key != cacheKey }
+                            .minByOrNull { it.value.timestampMs }?.key ?: break
+                        updatedMap.remove(oldestKey)
+                    }
+
+                    val mapJson = gson.toJson(updatedMap)
+                    ns.memoizedRawMapJson = mapJson
+                    ns.memoizedLocationMap = updatedMap
+
+                    val editor = prefs.edit()
+                        .putString(KEY_LOCATION_CACHE_MAP, mapJson)
+
+                    if (shouldUpdateActiveSlot()) {
+                        editor
+                            .putString(KEY_CACHED_WEATHER, singleDataJson ?: gson.toJson(data))
+                            .putLong(KEY_CACHE_TIMESTAMP, now)
+                            .putString(KEY_CACHE_LOCATION, cacheKey)
+                    }
+                    if (isGps) {
+                        editor
+                            .putString(KEY_DEVICE_WEATHER, singleDataJson ?: gson.toJson(data))
+                            .putLong(KEY_DEVICE_WEATHER_TIMESTAMP, now)
+                    }
+                    editor.apply()
                 }
-                editor.apply()
             }
         } catch (_: Exception) {
             // Ignore cache write failure
@@ -358,10 +503,25 @@ class WeatherLocalDataSource(
      */
     fun saveDeviceWeather(data: WeatherDashboardData) {
         try {
-            prefs.edit()
-                .putString(KEY_DEVICE_WEATHER, gson.toJson(data))
-                .putLong(KEY_DEVICE_WEATHER_TIMESTAMP, System.currentTimeMillis())
-                .apply()
+            val now = System.currentTimeMillis()
+            val dataJson = gson.toJson(data)
+            val ns = namespace
+            if (cacheDir != null) {
+                synchronized(ns.lock) {
+                    ensureCacheDir(cacheDir)
+                    writeFileAtomic(deviceWeatherFile(cacheDir), dataJson)
+                    ns.deviceWeather = CachedWeatherEntry(timestampMs = now, data = data)
+                    prefs.edit()
+                        .remove(KEY_DEVICE_WEATHER)
+                        .putLong(KEY_DEVICE_WEATHER_TIMESTAMP, now)
+                        .apply()
+                }
+            } else {
+                prefs.edit()
+                    .putString(KEY_DEVICE_WEATHER, dataJson)
+                    .putLong(KEY_DEVICE_WEATHER_TIMESTAMP, now)
+                    .apply()
+            }
         } catch (_: Exception) {
             // Ignore cache write failure
         }
@@ -371,11 +531,34 @@ class WeatherLocalDataSource(
         maxAgeMs: Long = Long.MAX_VALUE,
         now: Long = System.currentTimeMillis()
     ): WeatherDashboardData? {
-        val age = now - prefs.getLong(KEY_DEVICE_WEATHER_TIMESTAMP, 0L)
+        val ts = prefs.getLong(KEY_DEVICE_WEATHER_TIMESTAMP, 0L)
+        val age = now - ts
         if (age < 0L || age > maxAgeMs) return null
+        val ns = namespace
+        if (cacheDir != null) {
+            synchronized(ns.lock) {
+                val mem = ns.deviceWeather
+                if (mem != null && mem.timestampMs == ts && mem.data.dailyList.isNotEmpty()) {
+                    return mem.data
+                }
+                val fromFile = readDataFile(deviceWeatherFile(cacheDir))?.takeIf { it.dailyList.isNotEmpty() }
+                if (fromFile != null) {
+                    ns.deviceWeather = CachedWeatherEntry(timestampMs = ts, data = fromFile)
+                    return fromFile
+                }
+            }
+        }
         val json = prefs.getString(KEY_DEVICE_WEATHER, null) ?: return null
         return try {
-            gson.fromJson(json, WeatherDashboardData::class.java)?.takeIf { it.dailyList.isNotEmpty() }
+            gson.fromJson(json, WeatherDashboardData::class.java)
+                ?.takeIf { it.dailyList.isNotEmpty() }
+                ?.also { parsed ->
+                    if (cacheDir != null) {
+                        synchronized(ns.lock) {
+                            ns.deviceWeather = CachedWeatherEntry(timestampMs = ts, data = parsed)
+                        }
+                    }
+                }
         } catch (_: Exception) {
             null
         }
@@ -456,14 +639,28 @@ class WeatherLocalDataSource(
     }
 
     fun clearCache() {
-        synchronized(CACHE_MAP_LOCK) {
-            memoizedRawMapJson = null
-            memoizedLocationMap = emptyMap()
+        val ns = namespace
+        synchronized(ns.lock) {
+            ns.lru.clear()
+            ns.activeWeather = null
+            ns.deviceWeather = null
+            ns.memoizedRawMapJson = null
+            ns.memoizedLocationMap = emptyMap()
+            cacheDir?.let { dir ->
+                runCatching {
+                    if (dir.exists()) {
+                        dir.listFiles()?.forEach { it.delete() }
+                    }
+                }
+            }
             prefs.edit()
                 .remove(KEY_CACHED_WEATHER)
                 .remove(KEY_CACHE_TIMESTAMP)
                 .remove(KEY_CACHE_LOCATION)
                 .remove(KEY_LOCATION_CACHE_MAP)
+                .remove(KEY_LOCATION_CACHE_INDEX)
+                .remove(KEY_DEVICE_WEATHER)
+                .remove(KEY_DEVICE_WEATHER_TIMESTAMP)
                 .apply()
         }
     }
@@ -493,15 +690,53 @@ class WeatherLocalDataSource(
     private fun gpsLocationKey(latitude: Double, longitude: Double): String =
         "gps_%.2f,%.2f".format(Locale.US, latitude, longitude)
 
-    private fun loadLocationCacheMap(): Map<String, CachedWeatherEntry> {
+    private fun loadIndexLocked(ns: CacheNamespaceState): Map<String, Long> {
+        val indexJson = prefs.getString(KEY_LOCATION_CACHE_INDEX, null)
+        if (!indexJson.isNullOrBlank()) {
+            return try {
+                val type = object : TypeToken<Map<String, Long>>() {}.type
+                gson.fromJson<Map<String, Long>>(indexJson, type) ?: emptyMap()
+            } catch (_: Exception) {
+                emptyMap()
+            }
+        }
+        val legacyMap = loadLegacyLocationCacheMapLocked(ns)
+        if (legacyMap.isEmpty()) return emptyMap()
+        return legacyMap.mapValues { it.value.timestampMs }
+    }
+
+    private fun loadAllEntriesLocked(ns: CacheNamespaceState): Map<String, CachedWeatherEntry> {
+        val dir = cacheDir ?: return loadLegacyLocationCacheMapLocked(ns)
+        val index = loadIndexLocked(ns)
+        if (index.isEmpty()) {
+            return loadLegacyLocationCacheMapLocked(ns)
+        }
+        val result = LinkedHashMap<String, CachedWeatherEntry>(index.size)
+        val legacy by lazy { loadLegacyLocationCacheMapLocked(ns) }
+        index.forEach { (key, _) ->
+            val mem = ns.lru[key]
+            if (mem != null) {
+                result[key] = mem
+            } else {
+                val fromFile = readEntryFile(locFileFor(dir, key)) ?: legacy[key]
+                if (fromFile != null) {
+                    ns.lru[key] = fromFile
+                    result[key] = fromFile
+                }
+            }
+        }
+        return result
+    }
+
+    private fun loadLegacyLocationCacheMapLocked(ns: CacheNamespaceState): Map<String, CachedWeatherEntry> {
         val json = prefs.getString(KEY_LOCATION_CACHE_MAP, null)
         if (json == null) {
-            memoizedRawMapJson = null
-            memoizedLocationMap = emptyMap()
+            ns.memoizedRawMapJson = null
+            ns.memoizedLocationMap = emptyMap()
             return emptyMap()
         }
-        if (json == memoizedRawMapJson) {
-            return memoizedLocationMap
+        if (json == ns.memoizedRawMapJson) {
+            return ns.memoizedLocationMap
         }
         val parsed = try {
             val type = object : TypeToken<Map<String, CachedWeatherEntry>>() {}.type
@@ -509,9 +744,59 @@ class WeatherLocalDataSource(
         } catch (_: Exception) {
             emptyMap()
         }
-        memoizedRawMapJson = json
-        memoizedLocationMap = parsed
+        ns.memoizedRawMapJson = json
+        ns.memoizedLocationMap = parsed
         return parsed
+    }
+
+    private fun ensureCacheDir(dir: File) {
+        if (!dir.exists()) dir.mkdirs()
+    }
+
+    private fun locFileFor(dir: File, key: String): File {
+        return File(dir, "loc_${sha256Prefix16(key)}.json")
+    }
+
+    private fun activeWeatherFile(dir: File): File = File(dir, "active_weather.json")
+
+    private fun deviceWeatherFile(dir: File): File = File(dir, "device_weather.json")
+
+    private fun readEntryFile(file: File): CachedWeatherEntry? {
+        if (!file.exists()) return null
+        return try {
+            gson.fromJson(file.readText(Charsets.UTF_8), CachedWeatherEntry::class.java)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun readDataFile(file: File): WeatherDashboardData? {
+        if (!file.exists()) return null
+        return try {
+            gson.fromJson(file.readText(Charsets.UTF_8), WeatherDashboardData::class.java)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun writeFileAtomic(target: File, content: String) {
+        val parent = target.parentFile
+        if (parent != null && !parent.exists()) parent.mkdirs()
+        val tmp = File(parent, "${target.name}.tmp")
+        tmp.writeText(content, Charsets.UTF_8)
+        if (!tmp.renameTo(target)) {
+            target.writeText(content, Charsets.UTF_8)
+            tmp.delete()
+        }
+    }
+
+    private fun sha256Prefix16(value: String): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))
+        val sb = StringBuilder(16)
+        for (i in 0 until 8) {
+            sb.append(String.format(Locale.US, "%02x", digest[i].toInt() and 0xFF))
+        }
+        return sb.toString()
     }
 
     private fun defaultPopularCities(): List<SavedLocation> = listOf(
@@ -522,12 +807,15 @@ class WeatherLocalDataSource(
     )
 
     companion object {
-        private val CACHE_MAP_LOCK = Any()
+        private val NAMESPACES_LOCK = Any()
+        private val namespaces = HashMap<String, CacheNamespaceState>()
+        private const val WEATHER_CACHE_DIR = "weather_cache"
         private const val PREFS_NAME = "weather_dashboard_cache"
         private const val KEY_CACHED_WEATHER = "cached_weather_json"
         private const val KEY_CACHE_TIMESTAMP = "cached_weather_timestamp"
         private const val KEY_CACHE_LOCATION = "cached_weather_location_key"
         private const val KEY_LOCATION_CACHE_MAP = "cached_weather_location_map_json"
+        private const val KEY_LOCATION_CACHE_INDEX = "cached_weather_location_index_json"
         private const val KEY_DEVICE_WEATHER = "device_weather_json"
         private const val KEY_DEVICE_WEATHER_TIMESTAMP = "device_weather_timestamp"
         private const val KEY_SAVED_LOCATIONS = "saved_locations_json"
