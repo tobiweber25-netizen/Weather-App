@@ -122,7 +122,7 @@ fun SevereWeatherAlertPill(
         SeverityRiskLevel.LOW -> Icons.Default.Shield
     }
 
-    val beaconAlpha = if (effectiveRisk >= SeverityRiskLevel.MODERATE) {
+    val beaconAlphaState: State<Float>? = if (effectiveRisk >= SeverityRiskLevel.MODERATE) {
         val pulseTransition = rememberInfiniteTransition(label = "alert_beacon_pulse")
         pulseTransition.animateFloat(
             initialValue = 0.45f,
@@ -132,9 +132,9 @@ fun SevereWeatherAlertPill(
                 repeatMode = RepeatMode.Reverse
             ),
             label = "beacon_alpha"
-        ).value
+        )
     } else {
-        1.0f
+        null
     }
 
     val topOfficial = visibleOfficialAlerts.firstOrNull()
@@ -183,7 +183,7 @@ fun SevereWeatherAlertPill(
                     Box(
                         modifier = Modifier
                             .size(IconSizeTokens.Large)
-                            .graphicsLayer { alpha = beaconAlpha }
+                            .graphicsLayer { alpha = beaconAlphaState?.value ?: 1.0f }
                             .clip(CircleShape)
                             .background(accentTint.copy(alpha = 0.22f))
                     )

@@ -415,4 +415,60 @@ class WeatherViewModelAndPagerSyncTest {
         override fun getSharedPreferences(name: String?, mode: Int): SharedPreferences =
             prefsByName.computeIfAbsent(name ?: "default") { FakeSharedPreferences() }
     }
+
+    @Test
+    fun testReorderRestoreStorySeedingAndShortSearchIdleGuard() {
+        val app = FakeApplication()
+        val localSource = WeatherLocalDataSource(app)
+        localSource.saveLocations(listOf(london, tokyo, paris))
+        localSource.setSelectedCustomLocation(london)
+        localSource.saveWeather(makeDashboardData("London", "Europe/London", london.latitude, london.longitude, 18), london, updateActiveSlot = true)
+        localSource.saveWeather(makeDashboardData("Tokyo", "Asia/Tokyo", tokyo.latitude, tokyo.longitude, 21), tokyo, updateActiveSlot = false)
+
+        val stubOm = ControlledOpenMeteoService { lat, _ ->
+            if (lat > 50.0) makeOmForecast("Europe/London", 18.0) else makeOmForecast("Asia/Tokyo", 21.0)
+        }
+        val repo = WeatherRepository(
+            openMeteoService = stubOm,
+            airQualityService = StubAqiService(),
+            apiKey = "",
+            localDataSource = localSource
+        )
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined).also { activeScope = it }
+        val vm = WeatherViewModel(
+            application = app,
+            repository = repo,
+            locationClient = LocationClient(app),
+            ioDispatcher = Dispatchers.Unconfined,
+            enablePolling = false,
+            scopeOverride = scope
+        )
+
+        // 1. Reorder swaps valid indices and persists, while out-of-bounds indices are safe no-ops
+        vm.reorderSavedLocations(0, 2)
+        assertEquals(listOf("Tokyo", "Paris", "London"), vm.savedLocations.value.map { it.name })
+        assertEquals(listOf("Tokyo", "Paris", "London"), localSource.getSavedLocations().map { it.name })
+        vm.reorderSavedLocations(-1, 5)
+        assertEquals(listOf("Tokyo", "Paris", "London"), vm.savedLocations.value.map { it.name })
+
+        // 2. Remove & restore puts location back cleanly at original index without duplicating
+        vm.removeSavedLocation(paris)
+        assertEquals(listOf("Tokyo", "London"), vm.savedLocations.value.map { it.name })
+        vm.restoreSavedLocation(paris, 1)
+        assertEquals(listOf("Tokyo", "Paris", "London"), vm.savedLocations.value.map { it.name })
+        vm.restoreSavedLocation(paris, 0) // duplicate ignored
+        assertEquals(listOf("Tokyo", "Paris", "London"), vm.savedLocations.value.map { it.name })
+
+        // 3. Settled-page story seeding writes an instant offline story when page is Ready
+        val tokyoKey = WeatherViewModel.pageKeyFor(tokyo)
+        vm.onSwipeToPage(1) // Tokyo at page index 1 after reorder
+        vm.requestStoryForSettledPage(1)
+        val seededStory = vm.pageStories.value[tokyoKey]
+        assertNotNull(seededStory)
+        assertTrue(seededStory!!.contains("Tokyo"))
+
+        // 4. Queries under 2 characters stay Idle immediately
+        vm.searchCities("a")
+        assertEquals(LocationSearchState.Idle, vm.searchState.value)
+    }
 }

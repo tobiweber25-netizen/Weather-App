@@ -13,6 +13,7 @@ import com.google.weatherapp.location.LocationClient
 import com.google.weatherapp.update.AppUpdateManager
 import com.google.weatherapp.update.UpdateCheckState
 import com.google.weatherapp.update.UpdateDownloadState
+import com.google.weatherapp.ui.components.AiWeatherStoryService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -20,9 +21,12 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
@@ -55,6 +59,16 @@ class WeatherViewModel @JvmOverloads constructor(
 
     private val _pageStates = MutableStateFlow<Map<String, WeatherUiState>>(emptyMap())
     val pageStates: StateFlow<Map<String, WeatherUiState>> = _pageStates.asStateFlow()
+
+    private val _pageStories = MutableStateFlow<Map<String, String>>(emptyMap())
+    val pageStories: StateFlow<Map<String, String>> = _pageStories.asStateFlow()
+
+    private val _refreshErrorEvent = MutableSharedFlow<String>(extraBufferCapacity = 1)
+    val refreshErrorEvent: SharedFlow<String> = _refreshErrorEvent.asSharedFlow()
+
+    private val aiStoryService: AiWeatherStoryService by lazy {
+        AiWeatherStoryService(context = getApplication())
+    }
 
     private val _refreshingPages = MutableStateFlow<Set<String>>(emptySet())
     val refreshingPages: StateFlow<Set<String>> = _refreshingPages.asStateFlow()
@@ -107,6 +121,8 @@ class WeatherViewModel @JvmOverloads constructor(
     private var prefetchJob: Job? = null
     private var widgetUpdateJob: Job? = null
     private var pollingJob: Job? = null
+    private var storyJob: Job? = null
+    private var lastRequestedStoryKey: String? = null
     private var updateCheckJob: Job? = null
     private var updateDownloadJob: Job? = null
     private var downloadedApkFile: File? = null
@@ -522,6 +538,69 @@ class WeatherViewModel @JvmOverloads constructor(
         }
     }
 
+    fun requestStoryForSettledPage(pageIndex: Int) {
+        val loc = locationForPage(pageIndex)
+        val pageKey = pageKeyFor(loc)
+        val successData = (_pageStates.value[pageKey] as? WeatherUiState.Success)?.data ?: return
+
+        val immediateSeed = successData.hero.weatherStory?.takeIf { it.isNotBlank() }
+            ?: _pageStories.value[pageKey]
+            ?: aiStoryService.buildOfflineStory(successData.hero, successData.telemetry, successData.alert)
+        if (_pageStories.value[pageKey] == null) {
+            _pageStories.update { it + (pageKey to immediateSeed) }
+        }
+        if (successData.hero.weatherStory != null) return
+
+        val bucketKey = "$pageKey|${
+            aiStoryService.buildStoryCacheKey(
+                hero = successData.hero,
+                telemetry = successData.telemetry,
+                alert = successData.alert,
+                nowcast = successData.nowcast,
+                isOffline = successData.isOfflineData
+            )
+        }"
+        if (lastRequestedStoryKey == bucketKey && _pageStories.value.containsKey(pageKey)) {
+            return
+        }
+        lastRequestedStoryKey = bucketKey
+        storyJob?.cancel()
+        storyJob = vmScope.launch {
+            val generated = aiStoryService.generateStory(
+                hero = successData.hero,
+                telemetry = successData.telemetry,
+                alert = successData.alert,
+                nowcast = successData.nowcast,
+                isOffline = successData.isOfflineData
+            )
+            if (!generated.isNullOrBlank()) {
+                _pageStories.update { it + (pageKey to generated) }
+            }
+        }
+    }
+
+    fun reorderSavedLocations(fromIndex: Int, toIndex: Int) {
+        val current = _savedLocations.value
+        if (fromIndex !in current.indices || toIndex !in current.indices || fromIndex == toIndex) return
+        val updated = current.toMutableList().apply {
+            add(toIndex, removeAt(fromIndex))
+        }
+        _savedLocations.value = updated
+        repository.saveLocations(updated)
+    }
+
+    fun restoreSavedLocation(location: SavedLocation, index: Int) {
+        val normalized = location.takeUnless { it.isCurrentGps } ?: return
+        val current = _savedLocations.value
+        if (current.any { LocationSearchEngine.isSamePlace(it, normalized) }) return
+        val insertIdx = index.coerceIn(0, current.size)
+        val updated = current.toMutableList().apply {
+            add(insertIdx, normalized)
+        }
+        _savedLocations.value = updated
+        repository.saveLocations(updated)
+    }
+
     fun searchCities(query: String) {
         searchJob?.cancel()
         val trimmed = query.trim()
@@ -529,10 +608,15 @@ class WeatherViewModel @JvmOverloads constructor(
             _searchState.value = LocationSearchState.Idle
             return
         }
-        _searchState.value = LocationSearchState.Searching
         searchJob = vmScope.launch {
             delay(250L)
-            _searchState.value = repository.searchPlaces(trimmed)
+            _searchState.value = LocationSearchState.Searching
+            val gpsCoords = locationClient.getCachedCoordinates()
+            _searchState.value = repository.searchPlaces(
+                query = trimmed,
+                biasLat = gpsCoords?.latitude,
+                biasLon = gpsCoords?.longitude
+            )
         }
     }
 
@@ -882,7 +966,11 @@ class WeatherViewModel @JvmOverloads constructor(
             } catch (e: Exception) {
                 Log.e("WeatherViewModel", "Error loading weather data for $key", e)
                 val current = _pageStates.value[key]
-                if (current !is WeatherUiState.Success && (!isPrefetch || isActivePage())) {
+                if (current is WeatherUiState.Success) {
+                    if (!isPrefetch && isActivePage()) {
+                        _refreshErrorEvent.tryEmit("Couldn't refresh weather — showing last saved forecast")
+                    }
+                } else if (!isPrefetch || isActivePage()) {
                     val fallback = withContext(ioDispatcher) {
                         val lastCoords = if (location == null) locationClient.getCachedCoordinates() else null
                         repository.getCachedWeatherForLocation(

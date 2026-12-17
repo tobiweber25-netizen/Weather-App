@@ -57,9 +57,9 @@ fun NothingWeatherIcon(
 ) {
     if (effectType == WeatherEffectType.OFF || effectType == WeatherEffectType.AUTO) return
 
-    val phase = if (animate) {
+    val phaseState = if (animate) {
         val infiniteTransition = rememberInfiniteTransition(label = "luminous_icon_anim")
-        val animated by infiniteTransition.animateFloat(
+        infiniteTransition.animateFloat(
             initialValue = 0f,
             targetValue = 1f,
             animationSpec = infiniteRepeatable(
@@ -68,20 +68,28 @@ fun NothingWeatherIcon(
             ),
             label = "icon_phase"
         )
-        animated
     } else {
-        0.15f
+        null
     }
 
     val foregroundCloudPath = remember { Path() }
     val backgroundCloudPath = remember { Path() }
     val shadowCloudPath = remember { Path() }
+    val boltPath = remember { Path() }
+    val starPath = remember { Path() }
+    val moonOuterPath = remember { Path() }
+    val moonCutoutPath = remember { Path() }
+    val moonCrescentPath = remember { Path() }
+    val lobeMainPath = remember { Path() }
+    val lobeLeftPath = remember { Path() }
+    val lobeRightPath = remember { Path() }
+    val lobeBridgePath = remember { Path() }
 
     Canvas(modifier = modifier.fillMaxSize()) {
         val width = size.width
         val height = size.height
         val sz = minOf(width, height)
-        val t = phase
+        val t = phaseState?.value ?: 0.15f
         val breathe = if (animate) sin(t * Math.PI * 2).toFloat() else 0f
 
         when {
@@ -94,7 +102,15 @@ fun NothingWeatherIcon(
                     breathe = breathe,
                     isDaytime = isDaytime && effectType != WeatherEffectType.CLEAR_NIGHT,
                     cloudPath = foregroundCloudPath,
-                    shadowPath = shadowCloudPath
+                    shadowPath = shadowCloudPath,
+                    starPath = starPath,
+                    moonOuterPath = moonOuterPath,
+                    moonCutoutPath = moonCutoutPath,
+                    moonCrescentPath = moonCrescentPath,
+                    lobeMainPath = lobeMainPath,
+                    lobeLeftPath = lobeLeftPath,
+                    lobeRightPath = lobeRightPath,
+                    lobeBridgePath = lobeBridgePath
                 )
             }
 
@@ -115,7 +131,11 @@ fun NothingWeatherIcon(
                     cy = height * 0.51f,
                     sz = sz,
                     t = t,
-                    animate = animate
+                    animate = animate,
+                    starPath = starPath,
+                    moonOuterPath = moonOuterPath,
+                    moonCutoutPath = moonCutoutPath,
+                    moonCrescentPath = moonCrescentPath
                 )
             }
 
@@ -127,7 +147,11 @@ fun NothingWeatherIcon(
                     cx = width * 0.58f - drift * 0.6f,
                     cy = height * 0.44f,
                     sz = sz,
-                    scale = 0.80f
+                    scale = 0.80f,
+                    lobeMain = lobeMainPath,
+                    lobeLeft = lobeLeftPath,
+                    lobeRight = lobeRightPath,
+                    capsuleBase = lobeBridgePath
                 )
                 drawPath(
                     path = backgroundCloudPath,
@@ -152,7 +176,11 @@ fun NothingWeatherIcon(
                     cx = width * 0.46f + drift,
                     cy = height * 0.58f,
                     sz = sz,
-                    scale = 1.00f
+                    scale = 1.00f,
+                    lobeMain = lobeMainPath,
+                    lobeLeft = lobeLeftPath,
+                    lobeRight = lobeRightPath,
+                    capsuleBase = lobeBridgePath
                 )
                 drawPath(path = shadowCloudPath, color = GlassCloudDropShadow)
 
@@ -162,7 +190,11 @@ fun NothingWeatherIcon(
                     cx = width * 0.46f + drift,
                     cy = height * 0.55f,
                     sz = sz,
-                    scale = 1.00f
+                    scale = 1.00f,
+                    lobeMain = lobeMainPath,
+                    lobeLeft = lobeLeftPath,
+                    lobeRight = lobeRightPath,
+                    capsuleBase = lobeBridgePath
                 )
                 drawLuminousGlassCloud(
                     cloudPath = foregroundCloudPath,
@@ -180,7 +212,11 @@ fun NothingWeatherIcon(
                     cx = width * 0.57f - drift,
                     cy = height * 0.36f,
                     sz = sz,
-                    scale = 0.76f
+                    scale = 0.76f,
+                    lobeMain = lobeMainPath,
+                    lobeLeft = lobeLeftPath,
+                    lobeRight = lobeRightPath,
+                    capsuleBase = lobeBridgePath
                 )
                 drawPath(
                     path = backgroundCloudPath,
@@ -227,7 +263,11 @@ fun NothingWeatherIcon(
                     cx = width * 0.47f + drift,
                     cy = height * 0.46f,
                     sz = sz,
-                    scale = 0.96f
+                    scale = 0.96f,
+                    lobeMain = lobeMainPath,
+                    lobeLeft = lobeLeftPath,
+                    lobeRight = lobeRightPath,
+                    capsuleBase = lobeBridgePath
                 )
                 drawPath(path = shadowCloudPath, color = GlassCloudDropShadow)
 
@@ -236,7 +276,11 @@ fun NothingWeatherIcon(
                     cx = width * 0.47f + drift,
                     cy = height * 0.43f,
                     sz = sz,
-                    scale = 0.96f
+                    scale = 0.96f,
+                    lobeMain = lobeMainPath,
+                    lobeLeft = lobeLeftPath,
+                    lobeRight = lobeRightPath,
+                    capsuleBase = lobeBridgePath
                 )
                 drawLuminousGlassCloud(
                     cloudPath = foregroundCloudPath,
@@ -258,7 +302,11 @@ fun NothingWeatherIcon(
                     cx = width * 0.57f - drift,
                     cy = height * 0.35f,
                     sz = sz,
-                    scale = 0.78f
+                    scale = 0.78f,
+                    lobeMain = lobeMainPath,
+                    lobeLeft = lobeLeftPath,
+                    lobeRight = lobeRightPath,
+                    capsuleBase = lobeBridgePath
                 )
                 drawPath(
                     path = backgroundCloudPath,
@@ -290,7 +338,8 @@ fun NothingWeatherIcon(
                 // Glowing electric golden-white lightning bolt
                 val lx = width * 0.50f
                 val ly = height * 0.46f
-                val boltPath = Path().apply {
+                boltPath.apply {
+                    reset()
                     moveTo(lx + sz * 0.035f, ly)
                     lineTo(lx - sz * 0.095f, ly + sz * 0.19f)
                     lineTo(lx + sz * 0.005f, ly + sz * 0.19f)
@@ -328,7 +377,11 @@ fun NothingWeatherIcon(
                     cx = width * 0.47f + drift,
                     cy = height * 0.41f,
                     sz = sz,
-                    scale = 0.95f
+                    scale = 0.95f,
+                    lobeMain = lobeMainPath,
+                    lobeLeft = lobeLeftPath,
+                    lobeRight = lobeRightPath,
+                    capsuleBase = lobeBridgePath
                 )
                 drawLuminousGlassCloud(
                     cloudPath = foregroundCloudPath,
@@ -349,7 +402,11 @@ fun NothingWeatherIcon(
                     cx = width * 0.57f - drift,
                     cy = height * 0.36f,
                     sz = sz,
-                    scale = 0.76f
+                    scale = 0.76f,
+                    lobeMain = lobeMainPath,
+                    lobeLeft = lobeLeftPath,
+                    lobeRight = lobeRightPath,
+                    capsuleBase = lobeBridgePath
                 )
                 drawPath(
                     path = backgroundCloudPath,
@@ -404,7 +461,11 @@ fun NothingWeatherIcon(
                     cx = width * 0.47f + drift,
                     cy = height * 0.43f,
                     sz = sz,
-                    scale = 0.95f
+                    scale = 0.95f,
+                    lobeMain = lobeMainPath,
+                    lobeLeft = lobeLeftPath,
+                    lobeRight = lobeRightPath,
+                    capsuleBase = lobeBridgePath
                 )
                 drawLuminousGlassCloud(
                     cloudPath = foregroundCloudPath,
@@ -509,7 +570,11 @@ private fun DrawScope.drawClearNightMoonIcon(
     cy: Float,
     sz: Float,
     t: Float,
-    animate: Boolean
+    animate: Boolean,
+    starPath: Path,
+    moonOuterPath: Path,
+    moonCutoutPath: Path,
+    moonCrescentPath: Path
 ) {
     val r = sz * 0.26f
 
@@ -529,22 +594,31 @@ private fun DrawScope.drawClearNightMoonIcon(
     )
 
     // 2. Crisp 4-point concave diamond stars
-    val starSpecs = listOf(
-        Triple(Offset(cx - sz * 0.27f, cy - sz * 0.23f), sz * 0.072f, 0),
-        Triple(Offset(cx + sz * 0.28f, cy - sz * 0.25f), sz * 0.056f, 1),
-        Triple(Offset(cx - sz * 0.22f, cy + sz * 0.24f), sz * 0.044f, 2)
+    val starPositions = arrayOf(
+        Offset(cx - sz * 0.27f, cy - sz * 0.23f),
+        Offset(cx + sz * 0.28f, cy - sz * 0.25f),
+        Offset(cx - sz * 0.22f, cy + sz * 0.24f)
     )
-    starSpecs.forEach { (pos, arm, idx) ->
+    val starArms = floatArrayOf(sz * 0.072f, sz * 0.056f, sz * 0.044f)
+    for (idx in 0 until 3) {
         val twinkle = if (animate) (0.55f + 0.45f * sin(t * Math.PI * 6 + idx * 1.8)).toFloat() else 0.88f
         drawDiamondStar(
-            center = pos,
-            radius = arm * (0.82f + 0.18f * twinkle),
+            target = starPath,
+            center = starPositions[idx],
+            radius = starArms[idx] * (0.82f + 0.18f * twinkle),
             color = StarTwinkleColor.copy(alpha = (0.45f + 0.55f * twinkle).coerceIn(0f, 1f))
         )
     }
 
     // 3. Sculpted pearlescent crescent moon
-    drawSculptedCrescentMoon(cx = cx, cy = cy, radius = r)
+    drawSculptedCrescentMoon(
+        cx = cx,
+        cy = cy,
+        radius = r,
+        outerCircle = moonOuterPath,
+        innerCutout = moonCutoutPath,
+        crescentPath = moonCrescentPath
+    )
 }
 
 private fun DrawScope.drawPartlyCloudyGlassIcon(
@@ -555,7 +629,15 @@ private fun DrawScope.drawPartlyCloudyGlassIcon(
     breathe: Float,
     isDaytime: Boolean,
     cloudPath: Path,
-    shadowPath: Path
+    shadowPath: Path,
+    starPath: Path,
+    moonOuterPath: Path,
+    moonCutoutPath: Path,
+    moonCrescentPath: Path,
+    lobeMainPath: Path,
+    lobeLeftPath: Path,
+    lobeRightPath: Path,
+    lobeBridgePath: Path
 ) {
     val drift = breathe * sz * 0.018f
     val orbCx = width * 0.60f - drift * 0.45f
@@ -603,11 +685,19 @@ private fun DrawScope.drawPartlyCloudyGlassIcon(
             center = Offset(orbCx, orbCy)
         )
         drawDiamondStar(
+            target = starPath,
             center = Offset(orbCx + sz * 0.20f, orbCy - sz * 0.16f),
             radius = sz * 0.048f,
             color = StarTwinkleColor.copy(alpha = 0.85f)
         )
-        drawSculptedCrescentMoon(cx = orbCx, cy = orbCy, radius = moonR)
+        drawSculptedCrescentMoon(
+            cx = orbCx,
+            cy = orbCy,
+            radius = moonR,
+            outerCircle = moonOuterPath,
+            innerCutout = moonCutoutPath,
+            crescentPath = moonCrescentPath
+        )
     }
 
     // Soft ambient depth shadow beneath frosted foreground cloud
@@ -616,7 +706,11 @@ private fun DrawScope.drawPartlyCloudyGlassIcon(
         cx = width * 0.44f + drift,
         cy = height * 0.60f,
         sz = sz,
-        scale = 0.96f
+        scale = 0.96f,
+        lobeMain = lobeMainPath,
+        lobeLeft = lobeLeftPath,
+        lobeRight = lobeRightPath,
+        capsuleBase = lobeBridgePath
     )
     drawPath(path = shadowPath, color = GlassCloudDropShadow)
 
@@ -626,7 +720,11 @@ private fun DrawScope.drawPartlyCloudyGlassIcon(
         cx = width * 0.44f + drift,
         cy = height * 0.57f,
         sz = sz,
-        scale = 0.96f
+        scale = 0.96f,
+        lobeMain = lobeMainPath,
+        lobeLeft = lobeLeftPath,
+        lobeRight = lobeRightPath,
+        capsuleBase = lobeBridgePath
     )
     drawLuminousGlassCloud(
         cloudPath = cloudPath,
@@ -641,14 +739,19 @@ private fun DrawScope.drawPartlyCloudyGlassIcon(
 private fun DrawScope.drawSculptedCrescentMoon(
     cx: Float,
     cy: Float,
-    radius: Float
+    radius: Float,
+    outerCircle: Path,
+    innerCutout: Path,
+    crescentPath: Path
 ) {
-    val outerCircle = Path().apply {
+    outerCircle.apply {
+        reset()
         addOval(Rect(cx - radius, cy - radius, cx + radius, cy + radius))
     }
     val cutoutRadius = radius * 0.80f
     val cutoutCenter = Offset(cx - radius * 0.44f, cy - radius * 0.28f)
-    val innerCutout = Path().apply {
+    innerCutout.apply {
+        reset()
         addOval(
             Rect(
                 cutoutCenter.x - cutoutRadius,
@@ -658,7 +761,8 @@ private fun DrawScope.drawSculptedCrescentMoon(
             )
         )
     }
-    val crescentPath = Path().apply {
+    crescentPath.apply {
+        reset()
         op(outerCircle, innerCutout, PathOperation.Difference)
     }
 
@@ -678,12 +782,14 @@ private fun DrawScope.drawSculptedCrescentMoon(
 }
 
 private fun DrawScope.drawDiamondStar(
+    target: Path,
     center: Offset,
     radius: Float,
     color: Color
 ) {
     val inner = radius * 0.24f
-    val path = Path().apply {
+    target.apply {
+        reset()
         moveTo(center.x, center.y - radius)
         quadraticTo(center.x + inner * 0.4f, center.y - inner * 0.4f, center.x + radius, center.y)
         quadraticTo(center.x + inner * 0.4f, center.y + inner * 0.4f, center.x, center.y + radius)
@@ -691,7 +797,7 @@ private fun DrawScope.drawDiamondStar(
         quadraticTo(center.x - inner * 0.4f, center.y - inner * 0.4f, center.x, center.y - radius)
         close()
     }
-    drawPath(path = path, color = color)
+    drawPath(path = target, color = color)
 }
 
 private fun DrawScope.drawLuminousGlassCloud(
@@ -767,7 +873,11 @@ private fun buildSculpturalCloudPath(
     cx: Float,
     cy: Float,
     sz: Float,
-    scale: Float
+    scale: Float,
+    lobeMain: Path,
+    lobeLeft: Path,
+    lobeRight: Path,
+    capsuleBase: Path
 ) {
     val bottomY = cy + sz * 0.12f * scale
     val rMain = sz * 0.175f * scale
@@ -777,18 +887,22 @@ private fun buildSculpturalCloudPath(
     val leftCx = cx - rMain * 0.98f
     val rightCx = cx + rMain * 1.02f
 
-    val mainLob = Path().apply {
+    lobeMain.apply {
+        reset()
         addOval(Rect(cx - rMain, bottomY - rMain * 2.02f, cx + rMain, bottomY - rMain * 0.02f))
     }
-    val leftLob = Path().apply {
+    lobeLeft.apply {
+        reset()
         addOval(Rect(leftCx - rLeft, bottomY - rLeft * 2.0f, leftCx + rLeft, bottomY))
     }
-    val rightLob = Path().apply {
+    lobeRight.apply {
+        reset()
         addOval(Rect(rightCx - rRight, bottomY - rRight * 2.0f, rightCx + rRight, bottomY))
     }
     // Exact tangent bridge between left and right lobe bottom points (C1 continuous, zero corners)
     val bridgeHeight = minOf(rLeft, rRight) * 1.15f
-    val capsuleBase = Path().apply {
+    capsuleBase.apply {
+        reset()
         addRect(
             Rect(
                 left = leftCx,
@@ -800,7 +914,7 @@ private fun buildSculpturalCloudPath(
     }
 
     target.reset()
-    target.op(mainLob, leftLob, PathOperation.Union)
-    target.op(target, rightLob, PathOperation.Union)
+    target.op(lobeMain, lobeLeft, PathOperation.Union)
+    target.op(target, lobeRight, PathOperation.Union)
     target.op(target, capsuleBase, PathOperation.Union)
 }

@@ -11,6 +11,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.Locale
 
 class WeatherRepository(
     private val apiService: GoogleWeatherApiService = ApiClient.weatherService,
@@ -24,6 +25,11 @@ class WeatherRepository(
     private val apiKey: String = BuildConfig.GOOGLE_WEATHER_API_KEY,
     private val localDataSource: WeatherLocalDataSource? = null
 ) {
+
+    private val searchCache = object : LinkedHashMap<String, Pair<Long, LocationSearchState>>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<Long, LocationSearchState>>?): Boolean =
+            size > 16
+    }
 
     private suspend fun <T> safeCall(label: String, block: suspend () -> T): T? = try {
         block()
@@ -121,9 +127,24 @@ class WeatherRepository(
      * plus direct latitude/longitude coordinate lookup. Never fabricates results and
      * distinguishes empty matches from network errors.
      */
-    suspend fun searchPlaces(query: String): LocationSearchState = withContext(Dispatchers.IO) {
+    suspend fun searchPlaces(
+        query: String,
+        biasLat: Double? = null,
+        biasLon: Double? = null
+    ): LocationSearchState = withContext(Dispatchers.IO) {
         val trimmed = query.trim()
         if (trimmed.length < 2) return@withContext LocationSearchState.Idle
+
+        val biasLatKey = biasLat?.let { String.format(Locale.US, "%.1f", it) } ?: "none"
+        val biasLonKey = biasLon?.let { String.format(Locale.US, "%.1f", it) } ?: "none"
+        val cacheKey = "${trimmed.lowercase(Locale.ROOT)}|$biasLatKey|$biasLonKey"
+        val nowMs = System.currentTimeMillis()
+        synchronized(searchCache) {
+            val cached = searchCache[cacheKey]
+            if (cached != null && (nowMs - cached.first) in 0..SEARCH_CACHE_TTL_MS) {
+                return@withContext cached.second
+            }
+        }
 
         // 1. Direct coordinate search (e.g. "-33.9249, 18.4241" or "35.68° N, 139.65° E")
         LocationSearchEngine.parseCoordinateQuery(trimmed)?.let { (lat, lon) ->
@@ -152,38 +173,42 @@ class WeatherRepository(
             )
         }
 
-        // 2. Parallel Open-Meteo + OpenStreetMap Photon global search
+        // 2. Parallel Open-Meteo + OpenStreetMap Photon global search with per-provider timeout
         coroutineScope {
-            var omSucceeded = false
-            var photonSucceeded = false
-
             val omDeferred = async {
                 try {
-                    val res = geocodingService.searchLocations(query = trimmed, count = 10)
-                    omSucceeded = true
-                    res.results.orEmpty()
+                    withTimeoutOrNull(2500L) {
+                        val res = geocodingService.searchLocations(query = trimmed, count = 10)
+                        true to res.results.orEmpty()
+                    } ?: (false to emptyList())
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
                     android.util.Log.w(TAG, "Open-Meteo geocoding failed: ${e.message}")
-                    emptyList()
+                    false to emptyList()
                 }
             }
             val photonDeferred = async {
                 try {
-                    val res = photonGeocodingService.searchLocations(query = trimmed, limit = 10)
-                    photonSucceeded = true
-                    res.features.orEmpty()
+                    withTimeoutOrNull(2500L) {
+                        val res = photonGeocodingService.searchLocations(
+                            query = trimmed,
+                            limit = 10,
+                            latitude = biasLat,
+                            longitude = biasLon
+                        )
+                        true to res.features.orEmpty()
+                    } ?: (false to emptyList())
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
                     android.util.Log.w(TAG, "Photon geocoding failed: ${e.message}")
-                    emptyList()
+                    false to emptyList()
                 }
             }
 
-            val omResults = omDeferred.await()
-            val photonFeatures = photonDeferred.await()
+            val (omSucceeded, omResults) = omDeferred.await()
+            val (photonSucceeded, photonFeatures) = photonDeferred.await()
 
             if (!omSucceeded && !photonSucceeded) {
                 return@coroutineScope LocationSearchState.Error("Check your internet connection and try again.")
@@ -194,11 +219,15 @@ class WeatherRepository(
                 omResults = omResults,
                 photonFeatures = photonFeatures
             )
-            if (merged.isEmpty()) {
+            val resultState = if (merged.isEmpty()) {
                 LocationSearchState.Empty(trimmed)
             } else {
                 LocationSearchState.Results(merged)
             }
+            synchronized(searchCache) {
+                searchCache[cacheKey] = System.currentTimeMillis() to resultState
+            }
+            resultState
         }
     }
 
@@ -438,3 +467,4 @@ class WeatherRepository(
 }
 
 private const val TAG = "WeatherRepository"
+private const val SEARCH_CACHE_TTL_MS = 5L * 60L * 1000L

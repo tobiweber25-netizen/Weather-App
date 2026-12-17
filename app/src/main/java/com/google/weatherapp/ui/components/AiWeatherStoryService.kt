@@ -1,22 +1,96 @@
 package com.google.weatherapp.ui.components
 
-import com.google.ai.client.generativeai.GenerativeModel
+import android.content.Context
+import com.google.gson.Gson
+import com.google.gson.JsonArray
+import com.google.gson.JsonObject
+import com.google.gson.JsonParser
+import com.google.gson.reflect.TypeToken
 import com.google.weatherapp.BuildConfig
+import com.google.weatherapp.data.api.ApiClient
+import com.google.weatherapp.data.api.await
 import com.google.weatherapp.data.model.BentoTelemetry
 import com.google.weatherapp.data.model.HeroWeather
 import com.google.weatherapp.data.model.PrecipitationNowcast
 import com.google.weatherapp.data.model.SevereAlertInfo
 import com.google.weatherapp.data.model.SeverityRiskLevel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.File
 
-class AiWeatherStoryService {
-    private val generativeModel = GenerativeModel(
-        modelName = "gemini-2.5-flash-lite",
-        apiKey = BuildConfig.GEMINI_API_KEY
-    )
+class AiWeatherStoryService(
+    private val context: Context? = null,
+    private val httpClient: OkHttpClient = ApiClient.okHttpClient
+) {
+    private val gson = Gson()
+    private val storyCache = object : LinkedHashMap<String, String>(40, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean {
+            return size > MAX_CACHED_STORIES
+        }
+    }
+    @Volatile
+    private var diskLoaded = false
 
-    private val storyCache = mutableMapOf<String, String>()
+    private fun ensureDiskCacheLoaded() {
+        if (diskLoaded) return
+        val dir = context?.cacheDir ?: run {
+            diskLoaded = true
+            return
+        }
+        try {
+            val file = File(dir, DISK_CACHE_FILENAME)
+            if (file.exists() && file.length() in 1L..262_144L) {
+                val type = object : TypeToken<LinkedHashMap<String, String>>() {}.type
+                val parsed: LinkedHashMap<String, String>? = gson.fromJson(file.readText(), type)
+                if (!parsed.isNullOrEmpty()) {
+                    synchronized(storyCache) {
+                        if (storyCache.isEmpty()) {
+                            parsed.entries.take(MAX_CACHED_STORIES).forEach { (k, v) ->
+                                if (k.isNotBlank() && v.isNotBlank()) storyCache[k] = v
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            // Corrupted cache ignored
+        } finally {
+            diskLoaded = true
+        }
+    }
+
+    private fun persistDiskCache() {
+        val dir = context?.cacheDir ?: return
+        try {
+            val snapshot = synchronized(storyCache) { LinkedHashMap(storyCache) }
+            val file = File(dir, DISK_CACHE_FILENAME)
+            file.writeText(gson.toJson(snapshot))
+        } catch (_: Exception) {
+            // Non-critical cache failure
+        }
+    }
+
+    internal fun buildStoryCacheKey(
+        hero: HeroWeather,
+        telemetry: BentoTelemetry?,
+        alert: SevereAlertInfo?,
+        nowcast: PrecipitationNowcast?,
+        isOffline: Boolean
+    ): String {
+        val tempBucket = kotlin.math.round(hero.tempDegrees / 2.0).toInt() * 2
+        val windBucket = (telemetry?.windSpeedKmH ?: 0) / 15
+        val highUv = (telemetry?.maxUvIndex ?: 0) >= 8
+        val alertKey = alert?.takeIf { it.riskLevel != SeverityRiskLevel.LOW }?.title.orEmpty()
+        val satKey = alert?.liveSatellite?.formatCompactSummary().orEmpty()
+        val precipKey = nowcast?.takeIf { it.isPrecipitationImminent }?.summaryText.orEmpty()
+        return "${hero.locationName}_${tempBucket}_${hero.conditionText}_${hero.isDaytime}_${windBucket}_${highUv}_${alertKey}_${satKey}_${precipKey}_$isOffline"
+    }
 
     suspend fun generateStory(
         hero: HeroWeather,
@@ -26,15 +100,12 @@ class AiWeatherStoryService {
         nowcast: PrecipitationNowcast? = null,
         isOffline: Boolean = false
     ): String? {
-        val alertKey = alert?.takeIf { it.riskLevel != SeverityRiskLevel.LOW }?.title.orEmpty()
-        val satKey = alert?.liveSatellite?.formatCompactSummary().orEmpty()
-        val precipKey = nowcast?.takeIf { it.isPrecipitationImminent }?.summaryText.orEmpty()
-        val cacheKey = "${hero.locationName}_${hero.tempDegrees}_${hero.conditionText}_${hero.isDaytime}_${alertKey}_${satKey}_${precipKey}_$isOffline"
-        synchronized(storyCache) {
-            storyCache[cacheKey]?.let { return it }
-        }
+        val cacheKey = buildStoryCacheKey(hero, telemetry, alert, nowcast, isOffline)
 
         if (isOffline) {
+            synchronized(storyCache) {
+                storyCache[cacheKey]?.let { return it }
+            }
             val offlineStory = buildOfflineStory(hero, telemetry, alert)
             synchronized(storyCache) {
                 storyCache[cacheKey] = offlineStory
@@ -43,53 +114,106 @@ class AiWeatherStoryService {
         }
 
         return withContext(Dispatchers.IO) {
-            val story = try {
-                if (BuildConfig.GEMINI_API_KEY.isBlank() || BuildConfig.GEMINI_API_KEY == "AIzaSyDummyKeyForGeminiApi") {
-                    null
-                } else {
-                    val contextLines = buildString {
-                        appendLine("Location: ${hero.locationName}")
-                        appendLine("Condition: ${hero.conditionText}")
-                        appendLine("Temperature: ${hero.tempDegrees}°C (Feels Like: ${hero.feelsLikeDegrees}°C)")
-                        appendLine("High/Low: ${hero.highDegrees}°C / ${hero.lowDegrees}°C")
-                        appendLine("Is Daytime: ${hero.isDaytime}")
-                        telemetry?.let { t ->
-                            val humPart = if (t.humidityPercent >= 0) ", Humidity: ${t.humidityPercent}%" else ""
-                            appendLine("Wind: ${t.windSpeedKmH} km/h (gusts ${t.windGustKmH} km/h)$humPart, UV: ${t.uvIndex} (${t.uvCategory})")
-                            if (t.precipitationMm > 0.0) appendLine("Expected 24h Precipitation: ${t.precipitationMm} mm")
-                            if (t.aqiCategory != "Unavailable") appendLine("Air Quality: ${t.aqiValue} ${t.aqiScaleLabel} (${t.aqiCategory})")
-                        }
-                        nowcast?.takeIf { it.isPrecipitationImminent }?.let { n ->
-                            appendLine("Short-Term Precipitation Forecast: ${n.summaryText}")
-                        }
-                        alert?.takeIf { it.riskLevel != SeverityRiskLevel.LOW }?.let { a ->
-                            appendLine("Active Alert: ${a.title} - ${a.subtitle}")
-                        }
-                        alert?.liveSatellite?.takeIf { it.hasActiveStormOrLightning || it.hasObservedRain }?.formatCompactSummary()?.let { sat ->
-                            appendLine("Live Space Satellite Observation (Meteosat): $sat")
-                        }
-                    }.trim()
-
-                    val prompt = """
-                        You are a $persona weather app assistant. Given the exact verified weather conditions below,
-                        generate a concise, accurate, maximum 2-sentence weather note that never contradicts any rain, snow, ice, wind, heat, UV, or storm alert.
-                        Always use metric units only (°C, km/h, mm, km, hPa) and never use Fahrenheit or mph.
-
-                        $contextLines
-                    """.trimIndent()
-
-                    val response = generativeModel.generateContent(prompt)
-                    response.text?.trim()?.replace("\"", "")
-                }
-            } catch (e: Exception) {
-                null
-            }
-
-            val finalStory = story?.takeIf { it.isNotBlank() } ?: buildOfflineStory(hero, telemetry, alert)
+            ensureDiskCacheLoaded()
             synchronized(storyCache) {
-                storyCache[cacheKey] = finalStory
+                storyCache[cacheKey]?.let { return@withContext it }
             }
-            finalStory
+
+            if (BuildConfig.GEMINI_API_KEY.isBlank() || BuildConfig.GEMINI_API_KEY == "AIzaSyDummyKeyForGeminiApi") {
+                return@withContext buildOfflineStory(hero, telemetry, alert)
+            }
+
+            val contextLines = buildString {
+                appendLine("Location: ${hero.locationName}")
+                appendLine("Condition: ${hero.conditionText}")
+                appendLine("Temperature: ${hero.tempDegrees}°C (Feels Like: ${hero.feelsLikeDegrees}°C)")
+                appendLine("High/Low: ${hero.highDegrees}°C / ${hero.lowDegrees}°C")
+                appendLine("Is Daytime: ${hero.isDaytime}")
+                telemetry?.let { t ->
+                    val humPart = if (t.humidityPercent >= 0) ", Humidity: ${t.humidityPercent}%" else ""
+                    appendLine("Wind: ${t.windSpeedKmH} km/h (gusts ${t.windGustKmH} km/h)$humPart, UV: ${t.uvIndex} (${t.uvCategory})")
+                    if (t.precipitationMm > 0.0) appendLine("Expected 24h Precipitation: ${t.precipitationMm} mm")
+                    if (t.aqiCategory != "Unavailable") appendLine("Air Quality: ${t.aqiValue} ${t.aqiScaleLabel} (${t.aqiCategory})")
+                }
+                nowcast?.takeIf { it.isPrecipitationImminent }?.let { n ->
+                    appendLine("Short-Term Precipitation Forecast: ${n.summaryText}")
+                }
+                alert?.takeIf { it.riskLevel != SeverityRiskLevel.LOW }?.let { a ->
+                    appendLine("Active Alert: ${a.title} - ${a.subtitle}")
+                }
+                alert?.liveSatellite?.takeIf { it.hasActiveStormOrLightning || it.hasObservedRain }?.formatCompactSummary()?.let { sat ->
+                    appendLine("Live Space Satellite Observation (Meteosat): $sat")
+                }
+            }.trim()
+
+            val prompt = """
+                You are a $persona weather app assistant. Given the exact verified weather conditions below,
+                generate a concise, accurate, maximum 2-sentence weather note that never contradicts any rain, snow, ice, wind, heat, UV, or storm alert.
+                Always use metric units only (°C, km/h, mm, km, hPa) and never use Fahrenheit or mph.
+
+                $contextLines
+            """.trimIndent()
+
+            val story = requestGeminiSummary(prompt)
+            if (!story.isNullOrBlank()) {
+                synchronized(storyCache) {
+                    storyCache[cacheKey] = story
+                }
+                persistDiskCache()
+                story
+            } else {
+                // Transient failure while online: return instant offline summary without poisoning cache
+                buildOfflineStory(hero, telemetry, alert)
+            }
+        }
+    }
+
+    private suspend fun requestGeminiSummary(prompt: String): String? {
+        return try {
+            withTimeoutOrNull(REQUEST_TIMEOUT_MS) {
+                val partObj = JsonObject().apply { addProperty("text", prompt) }
+                val partsArray = JsonArray().apply { add(partObj) }
+                val contentObj = JsonObject().apply { add("parts", partsArray) }
+                val contentsArray = JsonArray().apply { add(contentObj) }
+                val genConfig = JsonObject().apply {
+                    addProperty("maxOutputTokens", 120)
+                    addProperty("temperature", 0.6)
+                }
+                val payload = JsonObject().apply {
+                    add("contents", contentsArray)
+                    add("generationConfig", genConfig)
+                }
+
+                val request = Request.Builder()
+                    .url(GEMINI_ENDPOINT)
+                    .header("x-goog-api-key", BuildConfig.GEMINI_API_KEY)
+                    .post(gson.toJson(payload).toRequestBody(JSON_MEDIA_TYPE))
+                    .build()
+
+                httpClient.newCall(request).await().use { response ->
+                    if (!response.isSuccessful) return@withTimeoutOrNull null
+                    val body = response.body?.string() ?: return@withTimeoutOrNull null
+                    parseGeminiResponseText(body)
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    internal fun parseGeminiResponseText(rawJson: String): String? {
+        return try {
+            val root = JsonParser.parseString(rawJson).asJsonObject
+            val candidates = root.getAsJsonArray("candidates") ?: return null
+            val firstCandidate = candidates.firstOrNull()?.takeIf { it.isJsonObject }?.asJsonObject ?: return null
+            val content = firstCandidate.getAsJsonObject("content") ?: return null
+            val parts = content.getAsJsonArray("parts") ?: return null
+            val text = parts.firstOrNull()?.takeIf { it.isJsonObject }?.asJsonObject?.get("text")?.asString
+            text?.trim()?.replace("\"", "")?.takeIf { it.isNotBlank() }
+        } catch (_: Exception) {
+            null
         }
     }
 
@@ -143,5 +267,14 @@ class AiWeatherStoryService {
                 "Calm, settled conditions continue into the night."
         }
         return "$firstSentence $secondSentence"
+    }
+
+    companion object {
+        private const val MAX_CACHED_STORIES = 32
+        private const val DISK_CACHE_FILENAME = "weather_story_cache.json"
+        private const val REQUEST_TIMEOUT_MS = 8_000L
+        private const val GEMINI_ENDPOINT =
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-lite:generateContent"
+        private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
     }
 }

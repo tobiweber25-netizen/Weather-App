@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.location.Geocoder
 import android.os.Build
+import android.os.SystemClock
 import androidx.core.content.ContextCompat
 import com.google.android.gms.location.FusedLocationProviderClient
 import com.google.android.gms.location.LocationServices
@@ -65,9 +66,13 @@ class LocationClient(
                 }
                 if (!coords.locationName.isNullOrBlank()) {
                     putString("last_location_name", coords.locationName)
+                    putString("last_name_lat", coords.latitude.toString())
+                    putString("last_name_lon", coords.longitude.toString())
                 } else if (movedSignificantly && NetworkStatusHelper.isOnline(context)) {
                     // Keep the last known region name while offline so moving doesn't erase it
                     remove("last_location_name")
+                    remove("last_name_lat")
+                    remove("last_name_lon")
                 }
             }
             .apply()
@@ -79,6 +84,8 @@ class LocationClient(
             .remove("last_lon")
             .remove("last_altitude")
             .remove("last_location_name")
+            .remove("last_name_lat")
+            .remove("last_name_lon")
             .apply()
     }
 
@@ -109,7 +116,17 @@ class LocationClient(
             val lastLocation = withTimeoutOrNull(3000L) {
                 fusedClient.lastLocation.await()
             }
-            if (!forceFresh && lastLocation != null && (now - lastLocation.time) in 0..maxAgeMs) {
+            val isFreshLastLocation = if (lastLocation != null) {
+                if (lastLocation.elapsedRealtimeNanos > 0L) {
+                    val ageNanos = SystemClock.elapsedRealtimeNanos() - lastLocation.elapsedRealtimeNanos
+                    ageNanos in 0..(maxAgeMs * 1_000_000L)
+                } else {
+                    (now - lastLocation.time) in 0..maxAgeMs
+                }
+            } else {
+                false
+            }
+            if (!forceFresh && lastLocation != null && isFreshLastLocation) {
                 val name = resolveLocationName(lastLocation.latitude, lastLocation.longitude)
                 val alt = extractTrustedMslAltitude(lastLocation)
                 val coords = Coordinates(lastLocation.latitude, lastLocation.longitude, name, alt)
@@ -147,8 +164,16 @@ class LocationClient(
     }
 
     private suspend fun resolveLocationName(lat: Double, lon: Double): String? {
+        val cachedName = prefs.getString("last_location_name", null)
+        val nameLat = prefs.getString("last_name_lat", null)?.toDoubleOrNull()
+        val nameLon = prefs.getString("last_name_lon", null)?.toDoubleOrNull()
+        if (!cachedName.isNullOrBlank() && nameLat != null && nameLon != null &&
+            abs(lat - nameLat) <= 0.015 && abs(lon - nameLon) <= 0.015
+        ) {
+            return cachedName
+        }
         if (!NetworkStatusHelper.isOnline(context)) {
-            return getCachedCoordinates()?.locationName
+            return cachedName
         }
         val androidName = resolveViaAndroidGeocoder(lat, lon)
         if (!androidName.isNullOrBlank()) return androidName
@@ -175,8 +200,10 @@ class LocationClient(
                     }
                 }
             } else {
-                @Suppress("DEPRECATION")
-                geocoder.getFromLocation(lat, lon, 1)?.firstOrNull()
+                withTimeoutOrNull(2500L) {
+                    @Suppress("DEPRECATION")
+                    geocoder.getFromLocation(lat, lon, 1)?.firstOrNull()
+                }
             }
 
             if (address != null) {

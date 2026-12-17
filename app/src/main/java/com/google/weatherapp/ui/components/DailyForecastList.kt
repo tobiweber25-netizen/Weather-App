@@ -20,6 +20,8 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -173,11 +175,20 @@ private fun DailyForecastItemCard(
                 )
 
                 if (item.rainProbability >= 15) {
+                    val precipTypeLower = item.precipitationType.orEmpty().lowercase()
+                    val precipTint = when {
+                        precipTypeLower.contains("snow") ||
+                            precipTypeLower.contains("ice") ||
+                            precipTypeLower.contains("sleet") ||
+                            precipTypeLower.contains("blizzard") ||
+                            precipTypeLower.contains("flurr") -> SnowflakeColor
+                        else -> RainDropCyan
+                    }
                     Text(
                         text = "${item.rainProbability}%",
                         style = MaterialTheme.typography.labelSmall,
                         fontWeight = FontWeight.Bold,
-                        color = RainDropCyan,
+                        color = precipTint,
                         maxLines = 1,
                         softWrap = false
                     )
@@ -266,18 +277,27 @@ private fun HorizontalTempRangeBar(
 
         val startX = size.width * startRatio
         val endX = (size.width * endRatio).coerceAtLeast(startX + size.height)
+        val spanT = (maxTemp - minTemp).toFloat()
 
-        // Multi-stop thermal spectrum mapped across full bar width
+        // Absolute thermal spectrum color stops mapped to actual minTemp..maxTemp
+        val thermalStops = buildList {
+            add(0f to colorForAbsoluteTemp(minTemp.toFloat()))
+            if (spanT > 0.5f) {
+                listOf(0f, 10f, 20f, 28f, 36f).forEach { threshold ->
+                    if (threshold > minTemp && threshold < maxTemp) {
+                        val frac = ((threshold - minTemp) / spanT).coerceIn(0.01f, 0.99f)
+                        add(frac to colorForAbsoluteTemp(threshold))
+                    }
+                }
+            }
+            add(1f to colorForAbsoluteTemp(maxTemp.toFloat()))
+        }.toTypedArray()
+
         drawRoundRect(
             brush = Brush.horizontalGradient(
-                colors = listOf(
-                    TempBarCoolColor,
-                    TempBarMildColor,
-                    TempBarWarmColor,
-                    TempBarHotColor
-                ),
-                startX = 0f,
-                endX = size.width
+                colorStops = thermalStops,
+                startX = startX,
+                endX = endX
             ),
             topLeft = Offset(startX, 0f),
             size = Size(endX - startX, size.height),
@@ -301,5 +321,16 @@ private fun HorizontalTempRangeBar(
                 center = Offset(dotX, cy)
             )
         }
+    }
+}
+
+private fun colorForAbsoluteTemp(tempC: Float): Color {
+    return when {
+        tempC <= 0f -> MapTempFreezing
+        tempC < 10f -> lerp(MapTempFreezing, TempBarCoolColor, tempC / 10f)
+        tempC < 20f -> lerp(TempBarCoolColor, TempBarMildColor, (tempC - 10f) / 10f)
+        tempC < 28f -> lerp(TempBarMildColor, TempBarWarmColor, (tempC - 20f) / 8f)
+        tempC < 36f -> lerp(TempBarWarmColor, TempBarHotColor, (tempC - 28f) / 8f)
+        else -> TempBarHotColor
     }
 }

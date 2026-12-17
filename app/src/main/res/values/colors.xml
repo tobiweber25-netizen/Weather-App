@@ -5,4 +5,5 @@
     <color name="widget_preview_sun_gold">#FFFFD666</color>
     <color name="widget_preview_cloud_white">#FFFDFBF7</color>
     <color name="widget_preview_text_primary">#FFFDFBF7</color>
+    <color name="splash_night_bg">#060A16</color>
 </resources>

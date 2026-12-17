@@ -1,20 +1,35 @@
 package com.google.weatherapp.ui.components
 
 import androidx.compose.animation.core.*
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
+import androidx.compose.runtime.State
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import com.google.weatherapp.theme.*
+
+private fun Modifier.shimmerFill(offsetState: State<Float>): Modifier = drawBehind {
+    val x = offsetState.value
+    drawRect(
+        brush = Brush.linearGradient(
+            colors = listOf(
+                SkeletonShimmerBase,
+                SkeletonShimmerHighlight,
+                SkeletonShimmerBase
+            ),
+            start = Offset(x, 0f),
+            end = Offset(x + 340f, 220f)
+        )
+    )
+}
 
 /**
  * Silky directional glass shimmer placeholder that mirrors the live dashboard layout
@@ -25,7 +40,7 @@ fun WeatherSkeletonPlaceholder(
     modifier: Modifier = Modifier
 ) {
     val transition = rememberInfiniteTransition(label = "glass_shimmer_transition")
-    val shimmerOffset by transition.animateFloat(
+    val shimmerOffsetState = transition.animateFloat(
         initialValue = -400f,
         targetValue = 1200f,
         animationSpec = infiniteRepeatable(
@@ -35,20 +50,11 @@ fun WeatherSkeletonPlaceholder(
         label = "shimmer_sweep"
     )
 
-    val shimmerBrush = Brush.linearGradient(
-        colors = listOf(
-            SkeletonShimmerBase,
-            SkeletonShimmerHighlight,
-            SkeletonShimmerBase
-        ),
-        start = Offset(shimmerOffset, 0f),
-        end = Offset(shimmerOffset + 340f, 220f)
-    )
-
     Column(
         modifier = modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
+            .navigationBarsPadding()
             .padding(horizontal = SpacingTokens.Base, vertical = SpacingTokens.Small),
         verticalArrangement = Arrangement.spacedBy(SpacingTokens.Base)
     ) {
@@ -65,7 +71,7 @@ fun WeatherSkeletonPlaceholder(
                     .width(SpacingTokens.ContentPaddingBottom + SpacingTokens.Huge)
                     .height(SpacingTokens.ExtraLarge)
                     .clip(RoundedCornerShape(CornerTokens.Pill))
-                    .background(shimmerBrush)
+                    .shimmerFill(shimmerOffsetState)
             )
 
             Row(
@@ -76,14 +82,14 @@ fun WeatherSkeletonPlaceholder(
                     modifier = Modifier
                         .size(ComponentTokens.SkeletonIconSize)
                         .clip(CircleShape)
-                        .background(shimmerBrush)
+                        .shimmerFill(shimmerOffsetState)
                 )
                 Box(
                     modifier = Modifier
                         .width(SpacingTokens.ContentPaddingBottom + SpacingTokens.Large)
                         .height(ComponentTokens.SkeletonHeroTempHeight)
                         .clip(RoundedCornerShape(CornerTokens.Medium))
-                        .background(shimmerBrush)
+                        .shimmerFill(shimmerOffsetState)
                 )
             }
 
@@ -92,7 +98,7 @@ fun WeatherSkeletonPlaceholder(
                     .width(SpacingTokens.ContentPaddingBottom + SpacingTokens.Jumbo)
                     .height(ComponentTokens.SkeletonTitleHeight)
                     .clip(RoundedCornerShape(CornerTokens.Small))
-                    .background(shimmerBrush)
+                    .shimmerFill(shimmerOffsetState)
             )
 
             Box(
@@ -100,7 +106,7 @@ fun WeatherSkeletonPlaceholder(
                     .width(SpacingTokens.ContentPaddingBottom + SpacingTokens.Huge)
                     .height(ComponentTokens.SkeletonTextHeight)
                     .clip(RoundedCornerShape(CornerTokens.Pill))
-                    .background(shimmerBrush)
+                    .shimmerFill(shimmerOffsetState)
             )
 
             // Editorial Weather Story Glass Skeleton
@@ -118,14 +124,14 @@ fun WeatherSkeletonPlaceholder(
                             .fillMaxWidth(0.85f)
                             .height(ComponentTokens.SkeletonTextHeight)
                             .clip(RoundedCornerShape(CornerTokens.Small))
-                            .background(shimmerBrush)
+                            .shimmerFill(shimmerOffsetState)
                     )
                     Box(
                         modifier = Modifier
                             .fillMaxWidth(0.55f)
                             .height(ComponentTokens.SkeletonTextHeight)
                             .clip(RoundedCornerShape(CornerTokens.Small))
-                            .background(shimmerBrush)
+                            .shimmerFill(shimmerOffsetState)
                     )
                 }
             }
@@ -148,14 +154,14 @@ fun WeatherSkeletonPlaceholder(
                         .width(SpacingTokens.ContentPaddingBottom)
                         .height(ComponentTokens.SkeletonTextHeight)
                         .clip(RoundedCornerShape(CornerTokens.Pill))
-                        .background(shimmerBrush)
+                        .shimmerFill(shimmerOffsetState)
                 )
                 Box(
                     modifier = Modifier
                         .width(SpacingTokens.ContentPaddingBottom + SpacingTokens.Jumbo)
                         .height(SpacingTokens.Large)
                         .clip(RoundedCornerShape(CornerTokens.Pill))
-                        .background(shimmerBrush)
+                        .shimmerFill(shimmerOffsetState)
                 )
             }
             Row(
@@ -172,20 +178,20 @@ fun WeatherSkeletonPlaceholder(
                                 .width(SpacingTokens.Huge)
                                 .height(ComponentTokens.SkeletonTextHeight)
                                 .clip(RoundedCornerShape(CornerTokens.Small))
-                                .background(shimmerBrush)
+                                .shimmerFill(shimmerOffsetState)
                         )
                         Box(
                             modifier = Modifier
                                 .size(IconSizeTokens.Large)
                                 .clip(CircleShape)
-                                .background(shimmerBrush)
+                                .shimmerFill(shimmerOffsetState)
                         )
                         Box(
                             modifier = Modifier
                                 .width(SpacingTokens.ExtraLarge)
                                 .height(ComponentTokens.SkeletonTextHeight)
                                 .clip(RoundedCornerShape(CornerTokens.Small))
-                                .background(shimmerBrush)
+                                .shimmerFill(shimmerOffsetState)
                         )
                     }
                 }
@@ -211,20 +217,20 @@ fun WeatherSkeletonPlaceholder(
                             .width(ComponentTokens.DailyItemDayLabelWidth)
                             .height(ComponentTokens.SkeletonTextHeight)
                             .clip(RoundedCornerShape(CornerTokens.Small))
-                            .background(shimmerBrush)
+                            .shimmerFill(shimmerOffsetState)
                     )
                     Box(
                         modifier = Modifier
                             .size(IconSizeTokens.Medium)
                             .clip(CircleShape)
-                            .background(shimmerBrush)
+                            .shimmerFill(shimmerOffsetState)
                     )
                     Box(
                         modifier = Modifier
                             .width(ComponentTokens.TempBarWidth + SpacingTokens.Huge)
                             .height(ComponentTokens.SkeletonTextHeight)
                             .clip(RoundedCornerShape(CornerTokens.Pill))
-                            .background(shimmerBrush)
+                            .shimmerFill(shimmerOffsetState)
                     )
                 }
             }
@@ -247,14 +253,14 @@ fun WeatherSkeletonPlaceholder(
                         .fillMaxWidth(0.4f)
                         .height(ComponentTokens.SkeletonTextHeight)
                         .clip(RoundedCornerShape(CornerTokens.Small))
-                        .background(shimmerBrush)
+                        .shimmerFill(shimmerOffsetState)
                 )
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(ComponentTokens.BentoGaugeHeight)
                         .clip(RoundedCornerShape(CornerTokens.Medium))
-                        .background(shimmerBrush)
+                        .shimmerFill(shimmerOffsetState)
                 )
             }
         }
@@ -280,21 +286,21 @@ fun WeatherSkeletonPlaceholder(
                                 .fillMaxWidth(0.45f)
                                 .height(ComponentTokens.SkeletonTextHeight)
                                 .clip(RoundedCornerShape(CornerTokens.Small))
-                                .background(shimmerBrush)
+                                .shimmerFill(shimmerOffsetState)
                         )
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth(0.65f)
                                 .height(ComponentTokens.SkeletonTitleHeight)
                                 .clip(RoundedCornerShape(CornerTokens.Small))
-                                .background(shimmerBrush)
+                                .shimmerFill(shimmerOffsetState)
                         )
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth(0.55f)
                                 .height(ComponentTokens.SkeletonTextHeight)
                                 .clip(RoundedCornerShape(CornerTokens.Small))
-                                .background(shimmerBrush)
+                                .shimmerFill(shimmerOffsetState)
                         )
                     }
                 }

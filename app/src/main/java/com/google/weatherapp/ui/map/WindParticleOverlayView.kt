@@ -13,6 +13,7 @@ import androidx.compose.ui.graphics.toArgb
 import com.google.weatherapp.data.map.WeatherFieldMath
 import com.google.weatherapp.data.map.WeatherGridComposite
 import com.google.weatherapp.data.map.WindMetricMode
+import com.google.weatherapp.theme.MapTokens
 import com.google.weatherapp.theme.MapWindParticleCalm
 import com.google.weatherapp.theme.MapWindParticleGale
 import com.google.weatherapp.theme.MapWindParticleStrong
@@ -360,8 +361,8 @@ class WindParticleOverlayView(context: Context) : View(context), Choreographer.F
         val baseCount = if (subtleOverlayMode) subtleParticleCount else maxParticles
         val activeCount = if (isBatterySaverEnabled()) (baseCount / 2).coerceAtLeast(1) else baseCount
         val density = resources.displayMetrics.density
-        val minStroke = 1.05f * density
-        val maxStroke = 1.95f * density
+        val minStroke = MapTokens.WindParticleStrokeMin.value * density
+        val maxStroke = MapTokens.WindParticleStrokeMax.value * density
         val modeAlphaScale = if (subtleOverlayMode) 0.62f else 0.94f
 
         for (b in 0 until BATCH_COUNT) {

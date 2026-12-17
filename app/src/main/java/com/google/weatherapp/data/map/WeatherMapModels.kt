@@ -27,11 +27,12 @@ enum class WeatherMapLayer(
         legendStops = listOf(
             MapLegendStop(MapWindCalm, "0"),
             MapLegendStop(MapWindLight, "15"),
-            MapLegendStop(MapWindBreeze, "30"),
+            MapLegendStop(MapWindBreeze, "28"),
             MapLegendStop(MapWindFresh, "45"),
             MapLegendStop(MapWindStrong, "65"),
             MapLegendStop(MapWindGale, "85"),
-            MapLegendStop(MapWindStorm, "110+")
+            MapLegendStop(MapWindStorm, "110"),
+            MapLegendStop(MapWindHurricane, "140")
         )
     ),
     STORMS(
@@ -66,13 +67,15 @@ enum class WeatherMapLayer(
         unitLabel = "°C",
         supportsPastLoop = false,
         legendStops = listOf(
-            MapLegendStop(MapTempFrigid, "-10°"),
+            MapLegendStop(MapTempFrigid, "-15°"),
             MapLegendStop(MapTempFreezing, "0°"),
-            MapLegendStop(MapTempCool, "12°"),
-            MapLegendStop(MapTempMild, "20°"),
+            MapLegendStop(MapTempCold, "8°"),
+            MapLegendStop(MapTempCool, "15°"),
+            MapLegendStop(MapTempMild, "21°"),
             MapLegendStop(MapTempWarm, "28°"),
-            MapLegendStop(MapTempHot, "35°"),
-            MapLegendStop(MapTempScorching, "42°+")
+            MapLegendStop(MapTempHot, "34°"),
+            MapLegendStop(MapTempScorching, "40°"),
+            MapLegendStop(MapTempExtreme, "46°")
         )
     ),
     PRESSURE(
@@ -81,11 +84,11 @@ enum class WeatherMapLayer(
         unitLabel = "hPa",
         supportsPastLoop = false,
         legendStops = listOf(
-            MapLegendStop(MapPressureDeepLow, "985"),
+            MapLegendStop(MapPressureDeepLow, "980"),
             MapLegendStop(MapPressureLow, "1000"),
             MapLegendStop(MapPressureNeutral, "1013"),
             MapLegendStop(MapPressureHigh, "1024"),
-            MapLegendStop(MapPressureStrongHigh, "1036+")
+            MapLegendStop(MapPressureStrongHigh, "1038")
         )
     )
 }
@@ -109,7 +112,8 @@ enum class StormFieldMode {
 
 data class RainViewerRadarFrame(
     val timestampEpochSec: Long,
-    val path: String
+    val path: String,
+    val isNowcast: Boolean = false
 )
 
 enum class CapeRiskTier(val label: String) {

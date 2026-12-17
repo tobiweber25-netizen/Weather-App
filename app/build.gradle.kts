@@ -120,9 +120,6 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("com.squareup.okhttp3:logging-interceptor:4.12.0")
 
-    // Image loading
-    implementation("io.coil-kt:coil-compose:2.7.0")
-
     // Coroutines
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-play-services:1.9.0")
@@ -130,9 +127,6 @@ dependencies {
     testImplementation("junit:junit:4.13.2")
     debugImplementation("androidx.compose.ui:ui-tooling")
     debugImplementation("androidx.compose.ui:ui-test-manifest")
-
-    // Gemini
-    implementation("com.google.ai.client.generativeai:generativeai:0.9.0")
     
     // Reorderable
     implementation("sh.calvin.reorderable:reorderable:2.1.1")

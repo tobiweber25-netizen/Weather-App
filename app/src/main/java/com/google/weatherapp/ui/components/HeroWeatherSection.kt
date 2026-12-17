@@ -31,11 +31,14 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import com.google.weatherapp.data.local.OfflineForecastProjector
 import com.google.weatherapp.data.model.BentoTelemetry
+import com.google.weatherapp.data.model.EnsembleDispersion
 import com.google.weatherapp.data.model.HeroWeather
 import com.google.weatherapp.data.model.HourlyItem
 import com.google.weatherapp.data.model.PrecipitationNowcast
@@ -47,8 +50,6 @@ import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
-
-private val sharedAiService = AiWeatherStoryService()
 
 @Composable
 fun HeroWeatherSection(
@@ -64,13 +65,16 @@ fun HeroWeatherSection(
     activePageIndex: Int = 0,
     onSelectPageIndex: ((Int) -> Unit)? = null,
     onLocationClick: (() -> Unit)? = null,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    storyText: String? = null,
+    ensemble: EnsembleDispersion? = null,
+    isActivePage: Boolean = true
 ) {
     val activeEffect = remember(hero) { com.google.weatherapp.ui.resolveActiveEffect(hero) }
     val partlyCloudy = remember(hero.conditionText) { isPartlyCloudyCondition(hero.conditionText) }
 
-    // Live ticking clock for remote locations (updates every 30s cleanly)
-    val remoteLocalTimeText by produceState<String?>(initialValue = null, key1 = locationTimezone, key2 = isCurrentGps) {
+    // Live ticking clock for remote locations (runs only while this page is active)
+    val remoteLocalTimeText by produceState<String?>(initialValue = null, key1 = locationTimezone, key2 = isCurrentGps, key3 = isActivePage) {
         if (locationTimezone.isNullOrBlank()) {
             value = null
             return@produceState
@@ -96,6 +100,7 @@ fun HeroWeatherSection(
             } else {
                 null
             }
+            if (!isActivePage) break
             delay(30_000L)
         }
     }
@@ -193,13 +198,15 @@ fun HeroWeatherSection(
                     ) {
                         for (idx in 0 until pageCount) {
                             val isActive = idx == activePageIndex
+                            val dotDescription = if (idx == 0) "Current Location" else "Saved location $idx"
                             Box(
                                 contentAlignment = Alignment.Center,
                                 modifier = Modifier
                                     .defaultMinSize(
                                         minWidth = ComponentTokens.PageIndicatorTouchWidth,
-                                        minHeight = ComponentTokens.PageIndicatorTouchHeight
+                                        minHeight = SpacingTokens.Jumbo
                                     )
+                                    .semantics { contentDescription = dotDescription }
                                     .clip(RoundedCornerShape(CornerTokens.Pill))
                                     .then(
                                         if (onSelectPageIndex != null) Modifier.clickable { onSelectPageIndex(idx) }
@@ -297,7 +304,7 @@ fun HeroWeatherSection(
 
             Spacer(modifier = Modifier.height(SpacingTokens.Small))
 
-            // 4. High / Low & Feels Like Summary Row (Tabular Numerals)
+            // 4. High / Low & Feels Like Summary Row + Reason & Ensemble Confidence Chip
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(SpacingTokens.Medium)
@@ -319,6 +326,58 @@ fun HeroWeatherSection(
                     style = MaterialTheme.typography.titleMedium,
                     color = SkyTextSecondary
                 )
+            }
+
+            val resolvedFeelsLikeReason = remember(hero.feelsLikeReason, telemetry?.feelsLikeReason) {
+                hero.feelsLikeReason.ifBlank { telemetry?.feelsLikeReason.orEmpty() }.trim()
+            }
+            if (resolvedFeelsLikeReason.isNotBlank()) {
+                Spacer(modifier = Modifier.height(SpacingTokens.Micro))
+                Text(
+                    text = resolvedFeelsLikeReason,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = SkyTextSecondary,
+                    textAlign = TextAlign.Center,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            if (ensemble != null) {
+                var showEnsembleDetails by remember { mutableStateOf(false) }
+                Spacer(modifier = Modifier.height(SpacingTokens.Small))
+                val rangeLabel = "${ensemble.confidencePercent}% consensus · ${ensemble.p10Temp}°–${ensemble.p90Temp}°"
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(SpacingTokens.ExtraSmall)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(SpacingTokens.ExtraSmall),
+                        modifier = Modifier
+                            .defaultMinSize(minHeight = SpacingTokens.Jumbo)
+                            .clip(RoundedCornerShape(CornerTokens.Pill))
+                            .background(GlassPillHighlight)
+                            .clickable { showEnsembleDetails = !showEnsembleDetails }
+                            .padding(horizontal = SpacingTokens.Medium, vertical = SpacingTokens.Small)
+                    ) {
+                        Text(
+                            text = rangeLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = SkyTextPrimary
+                        )
+                    }
+                    AnimatedVisibility(visible = showEnsembleDetails) {
+                        Text(
+                            text = "${ensemble.confidenceTier} (${ensemble.modelAgreementSummary}) · P10 ${ensemble.p10Temp}° / P90 ${ensemble.p90Temp}°",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = SkyTextSecondary,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.padding(horizontal = SpacingTokens.Base)
+                        )
+                    }
+                }
             }
 
             Spacer(modifier = Modifier.height(SpacingTokens.Small))
@@ -346,7 +405,8 @@ fun HeroWeatherSection(
                     var currentTimeMs by remember(hero.lastUpdatedEpochMs) {
                         mutableLongStateOf(System.currentTimeMillis())
                     }
-                    LaunchedEffect(hero.lastUpdatedEpochMs) {
+                    LaunchedEffect(hero.lastUpdatedEpochMs, isActivePage) {
+                        if (!isActivePage) return@LaunchedEffect
                         while (true) {
                             delay(60_000L)
                             currentTimeMs = System.currentTimeMillis()
@@ -367,30 +427,13 @@ fun HeroWeatherSection(
                 }
             }
 
-            // 6. Editorial Pull-Quote "Weather Story" Luminous Glass Card
-            val storyKey = remember(hero.locationName, hero.tempDegrees, hero.conditionText, hero.isDaytime, alert?.title, nowcast?.summaryText, isOfflineData) {
-                "${hero.locationName}_${hero.tempDegrees}_${hero.conditionText}_${hero.isDaytime}_${alert?.title.orEmpty()}_${nowcast?.summaryText.orEmpty()}_$isOfflineData"
+            // 6. Editorial Pull-Quote "Weather Story" Luminous Glass Card (zero CLS via instant offline seed)
+            val currentStory = remember(storyText, hero, telemetry, alert) {
+                storyText?.takeIf { it.isNotBlank() }
+                    ?: hero.weatherStory?.takeIf { it.isNotBlank() }
+                    ?: AiWeatherStoryService().buildOfflineStory(hero, telemetry, alert)
             }
-            var weatherStory by remember(storyKey) {
-                mutableStateOf<String?>(hero.weatherStory)
-            }
-
-            LaunchedEffect(storyKey) {
-                if (hero.weatherStory != null) {
-                    weatherStory = hero.weatherStory
-                } else {
-                    weatherStory = sharedAiService.generateStory(
-                        hero = hero,
-                        telemetry = telemetry,
-                        alert = alert,
-                        nowcast = nowcast,
-                        isOffline = isOfflineData
-                    )
-                }
-            }
-
-            val currentStory = weatherStory
-            if (!currentStory.isNullOrBlank()) {
+            if (currentStory.isNotBlank()) {
                 Spacer(modifier = Modifier.height(SpacingTokens.Large))
 
                 Row(
@@ -427,7 +470,7 @@ fun HeroWeatherSection(
                         ) {
                             Icon(
                                 imageVector = Icons.Default.AutoAwesome,
-                                contentDescription = "Editorial Note",
+                                contentDescription = null,
                                 tint = SunCoreGold,
                                 modifier = Modifier.size(IconSizeTokens.Micro)
                             )
@@ -438,11 +481,17 @@ fun HeroWeatherSection(
                                 color = SunCoreGold.copy(alpha = 0.90f)
                             )
                         }
-                        Text(
-                            text = currentStory,
-                            style = EditorialStoryTextStyle,
-                            color = SkyTextPrimary
-                        )
+                        AnimatedContent(
+                            targetState = currentStory,
+                            transitionSpec = { fadeIn() togetherWith fadeOut() },
+                            label = "story_crossfade"
+                        ) { textToShow ->
+                            Text(
+                                text = textToShow,
+                                style = EditorialStoryTextStyle,
+                                color = SkyTextPrimary
+                            )
+                        }
                     }
                 }
             }

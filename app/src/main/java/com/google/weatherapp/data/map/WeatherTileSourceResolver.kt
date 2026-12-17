@@ -56,7 +56,8 @@ data class ResolvedMapTilePlan(
     val sourceBadge: String,
     val attributionLabel: String,
     val stormFieldMode: StormFieldMode = StormFieldMode.CAPE_ONLY,
-    val legendStops: List<MapLegendStop>? = null
+    val legendStops: List<MapLegendStop>? = null,
+    val radarFrameAgeLabel: String? = null
 )
 
 /**
@@ -84,6 +85,8 @@ object WeatherTileSourceResolver {
 
     private val ISO_UTC_FORMATTER: DateTimeFormatter =
         DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:00:00'Z'").withZone(ZoneOffset.UTC)
+    private val ISO_UTC_MINUTE_FORMATTER: DateTimeFormatter =
+        DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:00'Z'").withZone(ZoneOffset.UTC)
 
     private val EUMETSAT_H60B_LEGEND_NO_BOLT: List<MapLegendStop> = listOf(
         MapLegendStop(MapH60bLight, "0.5"),
@@ -97,11 +100,19 @@ object WeatherTileSourceResolver {
         EUMETSAT_H60B_LEGEND_NO_BOLT + MapLegendStop(MapHudLightningAccent, "Bolt")
 
     private val MODEL_PRECIP_LEGEND_NO_BOLT: List<MapLegendStop> = listOf(
-        MapLegendStop(MapRainLight, "0.5"),
-        MapLegendStop(MapRainModerate, "2"),
-        MapLegendStop(MapRainHeavy, "8"),
-        MapLegendStop(MapRainIntense, "20"),
-        MapLegendStop(MapRainExtreme, "40+")
+        MapLegendStop(MapRainLight, "0.1"),
+        MapLegendStop(MapRainModerate, "1.2"),
+        MapLegendStop(MapRainHeavy, "5"),
+        MapLegendStop(MapRainIntense, "14"),
+        MapLegendStop(MapRainExtreme, "32+")
+    )
+
+    private val SATELLITE_INFRARED_LEGEND: List<MapLegendStop> = listOf(
+        MapLegendStop(MapCanvasFallbackBg, "Warm"),
+        MapLegendStop(MapCloudThin, "Low"),
+        MapLegendStop(MapCloudDense, "Mid"),
+        MapLegendStop(MapRainLight, "Cold"),
+        MapLegendStop(PureWhite, "Storm Top")
     )
 
     private val MODEL_PRECIP_LEGEND_WITH_BOLT: List<MapLegendStop> =
@@ -308,10 +319,15 @@ object WeatherTileSourceResolver {
             )
         }
         val hasRadar = selectedRadarFrame != null
+        val frameAgeLabel = if (selectedRadarFrame != null && hourOffset == 0) {
+            formatRadarFrameAgeLabel(selectedRadarFrame.timestampEpochSec, nowUtc)
+        } else {
+            null
+        }
         val badge = when {
-            hasRadar && hasUsLightning -> "Live Radar & US Lightning"
+            hasRadar && hasUsLightning -> "Live Radar · ${frameAgeLabel ?: "Now"} & US Lightning"
             hasRadar && hourOffset < 0 -> "${hourOffset}h · Doppler Radar"
-            hasRadar -> "Live Doppler Radar"
+            hasRadar -> "Live Doppler Radar · ${frameAgeLabel ?: "Now"}"
             hasUsLightning -> "Open-Meteo Rain & US Lightning"
             hourOffset < 0 -> "${hourOffset}h · Open-Meteo Rain"
             else -> "Open-Meteo · Live Rain"
@@ -339,7 +355,8 @@ object WeatherTileSourceResolver {
             stormFieldMode = if (hasRadar) StormFieldMode.CAPE_ONLY else StormFieldMode.PRECIPITATION_AND_CAPE,
             legendStops = stormsLegend,
             sourceBadge = badge,
-            attributionLabel = attribution
+            attributionLabel = attribution,
+            radarFrameAgeLabel = frameAgeLabel
         )
     }
 
@@ -379,6 +396,7 @@ object WeatherTileSourceResolver {
                 ),
                 useSmoothOpenMeteoField = false,
                 openMeteoOverlayOpacity = 0f,
+                legendStops = if (satelliteMode == SatelliteMode.INFRARED) SATELLITE_INFRARED_LEGEND else null,
                 sourceBadge = "Meteosat $modeText · $timePrefix",
                 attributionLabel = "OpenFreeMap · EUMETSAT"
             )
@@ -398,6 +416,7 @@ object WeatherTileSourceResolver {
                 ),
                 useSmoothOpenMeteoField = false,
                 openMeteoOverlayOpacity = 0f,
+                legendStops = SATELLITE_INFRARED_LEGEND,
                 sourceBadge = "NOAA GOES-East IR · Live",
                 attributionLabel = "OpenFreeMap · NOAA / IEM"
             )
@@ -417,17 +436,192 @@ object WeatherTileSourceResolver {
         )
     }
 
+    fun resolveRadarLoop(
+        layer: WeatherMapLayer,
+        centerLat: Double,
+        centerLon: Double,
+        loopIndex: Int,
+        satelliteMode: SatelliteMode = SatelliteMode.GEOCOLOUR,
+        showLightning: Boolean = true,
+        showStormEnergy: Boolean = false,
+        rainViewerFrames: List<RainViewerRadarFrame> = emptyList(),
+        nowUtc: Instant = Instant.now()
+    ): Pair<ResolvedMapTilePlan, String> {
+        val inEumetsat = isInEumetsatDisk(centerLat, centerLon)
+        if (inEumetsat && (layer == WeatherMapLayer.STORMS || layer == WeatherMapLayer.SATELLITE)) {
+            val minuteOffsets = EUMETSAT_LOOP_MINUTE_OFFSETS
+            val safeIdx = loopIndex.coerceIn(0, minuteOffsets.lastIndex)
+            val minuteOffset = minuteOffsets[safeIdx]
+            val timeParam = buildEumetsatMinuteTimeParam(minuteOffset, nowUtc)
+            val idSuffix = timeParam ?: "live"
+            val offsetLabel = if (minuteOffset == 0) "Live · Now" else "${minuteOffset}m · 15m Loop"
+
+            if (layer == WeatherMapLayer.SATELLITE) {
+                val wmsLayer = if (satelliteMode == SatelliteMode.GEOCOLOUR) {
+                    "mtg_fd:rgb_geocolour"
+                } else {
+                    "mtg_fd:ir105_hrfi"
+                }
+                val modeText = if (satelliteMode == SatelliteMode.GEOCOLOUR) "GeoColour" else "Infrared"
+                return ResolvedMapTilePlan(
+                    rasterLayers = listOf(
+                        ExternalRasterTileLayerSpec(
+                            id = "eumetsat-sat-${satelliteMode.name}-$idSuffix",
+                            urlTemplate = buildEumetsatWmsUrl(
+                                wmsLayer = wmsLayer,
+                                format = "image/jpeg",
+                                transparent = false,
+                                tileSize = 512,
+                                timeParam = timeParam
+                            ),
+                            maxZoom = 6f,
+                            tileSize = 512,
+                            opacity = if (satelliteMode == SatelliteMode.GEOCOLOUR) 0.88f else 0.78f,
+                            bounds = EUMETSAT_BOUNDS
+                        )
+                    ),
+                    useSmoothOpenMeteoField = false,
+                    openMeteoOverlayOpacity = 0f,
+                    legendStops = if (satelliteMode == SatelliteMode.INFRARED) SATELLITE_INFRARED_LEGEND else null,
+                    sourceBadge = "Meteosat $modeText · $offsetLabel",
+                    attributionLabel = "OpenFreeMap · EUMETSAT"
+                ) to offsetLabel
+            }
+
+            val layers = mutableListOf(
+                ExternalRasterTileLayerSpec(
+                    id = "eumetsat-h60b-$idSuffix",
+                    urlTemplate = buildEumetsatWmsUrl(
+                        wmsLayer = "msg_fes:h60b",
+                        format = "image/png",
+                        transparent = true,
+                        tileSize = 512,
+                        timeParam = timeParam
+                    ),
+                    maxZoom = 5f,
+                    tileSize = 512,
+                    opacity = 0.86f,
+                    bounds = EUMETSAT_BOUNDS
+                )
+            )
+            if (showLightning) {
+                layers.add(
+                    ExternalRasterTileLayerSpec(
+                        id = "eumetsat-lightning-$idSuffix",
+                        urlTemplate = buildEumetsatWmsUrl(
+                            wmsLayer = "mtg_fd:li_afa",
+                            format = "image/png",
+                            transparent = true,
+                            tileSize = 512,
+                            timeParam = timeParam
+                        ),
+                        maxZoom = 5f,
+                        tileSize = 512,
+                        opacity = 0.96f,
+                        bounds = EUMETSAT_BOUNDS
+                    )
+                )
+            }
+            val detail = if (showLightning) "Lightning & Rain" else "Satellite Rain"
+            return ResolvedMapTilePlan(
+                rasterLayers = layers,
+                useSmoothOpenMeteoField = showStormEnergy,
+                openMeteoOverlayOpacity = if (showStormEnergy) 0.34f else 0f,
+                stormFieldMode = StormFieldMode.CAPE_ONLY,
+                legendStops = if (showLightning) EUMETSAT_H60B_LEGEND_WITH_BOLT else EUMETSAT_H60B_LEGEND_NO_BOLT,
+                sourceBadge = "Meteosat · $detail · $offsetLabel",
+                attributionLabel = if (showStormEnergy) "OpenFreeMap · EUMETSAT · Open-Meteo" else "OpenFreeMap · EUMETSAT"
+            ) to offsetLabel
+        }
+
+        val loopFrames = selectRainViewerLoopFrames(rainViewerFrames)
+        if (layer == WeatherMapLayer.STORMS && loopFrames.isNotEmpty()) {
+            val safeIdx = loopIndex.coerceIn(0, loopFrames.lastIndex)
+            val frame = loopFrames[safeIdx]
+            val deltaMin = ((frame.timestampEpochSec - nowUtc.epochSecond) / 60L).toInt()
+            val frameLabel = when {
+                frame.isNowcast && deltaMin > 0 -> "+${deltaMin}m · Radar Nowcast"
+                deltaMin <= -2 -> "${deltaMin}m · Doppler Loop"
+                else -> "Live · Doppler Now"
+            }
+            val ageLabel = formatRadarFrameAgeLabel(frame.timestampEpochSec, nowUtc)
+            val inUs = isInUsLightningCoverage(centerLat, centerLon)
+            val hasUsLightning = !frame.isNowcast && abs(deltaMin) <= 15 && inUs && showLightning
+            val layers = mutableListOf(
+                ExternalRasterTileLayerSpec(
+                    id = "rainviewer-radar-${frame.timestampEpochSec}",
+                    urlTemplate = "$RAINVIEWER_TILE_HOST${frame.path}/512/{z}/{x}/{y}/2/1_1.png",
+                    maxZoom = 7f,
+                    tileSize = 512,
+                    opacity = 0.84f,
+                    bounds = null
+                )
+            )
+            if (hasUsLightning) {
+                layers.add(
+                    ExternalRasterTileLayerSpec(
+                        id = "vc-lightning-us",
+                        urlTemplate = "$VISUAL_CROSSING_TILE_BASE/lightning/{z}/{x}/{y}.webp?time=latest&unitGroup=metric",
+                        maxZoom = 8f,
+                        tileSize = 256,
+                        opacity = 0.95f,
+                        bounds = US_LIGHTNING_BOUNDS
+                    )
+                )
+            }
+            return ResolvedMapTilePlan(
+                rasterLayers = layers,
+                useSmoothOpenMeteoField = showStormEnergy,
+                openMeteoOverlayOpacity = if (showStormEnergy) 0.34f else 0f,
+                stormFieldMode = StormFieldMode.CAPE_ONLY,
+                legendStops = if (hasUsLightning) RAINVIEWER_RADAR_LEGEND_WITH_BOLT else RAINVIEWER_RADAR_LEGEND_NO_BOLT,
+                sourceBadge = if (frame.isNowcast) "Radar Nowcast · $frameLabel" else "Doppler Radar · $ageLabel",
+                attributionLabel = if (hasUsLightning) "OpenFreeMap · RainViewer · Visual Crossing" else "OpenFreeMap · RainViewer",
+                radarFrameAgeLabel = ageLabel
+            ) to frameLabel
+        }
+
+        val fallbackPlan = resolve(
+            layer = layer,
+            centerLat = centerLat,
+            centerLon = centerLon,
+            hourOffset = 0,
+            satelliteMode = satelliteMode,
+            showLightning = showLightning,
+            showStormEnergy = showStormEnergy,
+            rainViewerFrames = rainViewerFrames,
+            nowUtc = nowUtc
+        )
+        return fallbackPlan to "Live · Now"
+    }
+
+    internal val EUMETSAT_LOOP_MINUTE_OFFSETS = intArrayOf(-90, -75, -60, -45, -30, -15, 0)
+
     internal fun selectRainViewerFrame(
         frames: List<RainViewerRadarFrame>,
         hourOffset: Int,
         @Suppress("UNUSED_PARAMETER") nowUtc: Instant = Instant.now()
     ): RainViewerRadarFrame? {
-        if (frames.isEmpty() || hourOffset > 0) return null
-        val latest = frames.maxByOrNull { it.timestampEpochSec } ?: return null
+        val pastFrames = frames.filter { !it.isNowcast }
+        if (pastFrames.isEmpty() || hourOffset > 0) return null
+        val latest = pastFrames.maxByOrNull { it.timestampEpochSec } ?: return null
         if (hourOffset == 0) return latest
         // Anchor past offsets (-1h/-2h) to the pinned latest radar frame so zooming/panning never shifts frames
         val targetEpochSec = latest.timestampEpochSec + hourOffset * 3600L
-        return frames.minByOrNull { abs(it.timestampEpochSec - targetEpochSec) }
+        return pastFrames.minByOrNull { abs(it.timestampEpochSec - targetEpochSec) }
+    }
+
+    internal fun selectRainViewerLoopFrames(frames: List<RainViewerRadarFrame>): List<RainViewerRadarFrame> =
+        frames.sortedBy { it.timestampEpochSec }
+
+    internal fun formatRadarFrameAgeLabel(timestampEpochSec: Long, nowUtc: Instant = Instant.now()): String {
+        val diffMin = ((nowUtc.epochSecond - timestampEpochSec) / 60L).toInt()
+        return when {
+            diffMin < -1 -> "+${-diffMin}m nowcast"
+            diffMin <= 1 -> "Now"
+            diffMin < 60 -> "${diffMin}m ago"
+            else -> "${diffMin / 60}h ago"
+        }
     }
 
     internal fun parseRainViewerFrames(rawJson: String): List<RainViewerRadarFrame> {
@@ -435,16 +629,22 @@ object WeatherTileSourceResolver {
             val root = JsonParser.parseString(rawJson).asJsonObject
             val radar = root.getAsJsonObject("radar") ?: return emptyList()
             val past = radar.getAsJsonArray("past") ?: return emptyList()
-            buildList(past.size()) {
-                for (elem in past) {
+            val nowcast = radar.getAsJsonArray("nowcast")
+            val result = ArrayList<RainViewerRadarFrame>(past.size() + (nowcast?.size() ?: 0))
+            fun appendEntries(arr: JsonArray?, isNowcast: Boolean) {
+                if (arr == null) return
+                for (elem in arr) {
                     val obj = elem.asJsonObject
                     val time = obj.get("time")?.takeIf { !it.isJsonNull }?.asLong ?: continue
                     val path = obj.get("path")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
                     if (path.startsWith("/")) {
-                        add(RainViewerRadarFrame(timestampEpochSec = time, path = path))
+                        result.add(RainViewerRadarFrame(timestampEpochSec = time, path = path, isNowcast = isNowcast))
                     }
                 }
-            }.sortedBy { it.timestampEpochSec }
+            }
+            appendEntries(past, isNowcast = false)
+            appendEntries(nowcast, isNowcast = true)
+            result.sortedBy { it.timestampEpochSec }
         } catch (_: Exception) {
             emptyList()
         }
@@ -469,6 +669,19 @@ object WeatherTileSourceResolver {
         // Snap safely to whole hour in the past (guaranteed valid on PT10M/PT15M EUMETSAT layers)
         val pastInstant = nowUtc.truncatedTo(ChronoUnit.HOURS).plus(hourOffset.toLong(), ChronoUnit.HOURS)
         return ISO_UTC_FORMATTER.format(pastInstant)
+    }
+
+    internal fun buildEumetsatMinuteTimeParam(minuteOffset: Int, nowUtc: Instant): String? {
+        if (minuteOffset >= 0) return null
+        val zoned = nowUtc.atZone(ZoneOffset.UTC)
+        val flooredMinute = (zoned.minute / 15) * 15
+        val anchor = zoned
+            .withMinute(flooredMinute)
+            .withSecond(0)
+            .withNano(0)
+            .toInstant()
+            .plus(minuteOffset.toLong(), ChronoUnit.MINUTES)
+        return ISO_UTC_MINUTE_FORMATTER.format(anchor)
     }
 
     @Volatile private var cachedFiordStyleJson: String? = null

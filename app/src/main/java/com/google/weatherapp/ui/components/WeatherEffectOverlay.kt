@@ -1,16 +1,18 @@
 package com.google.weatherapp.ui.components
 
+import android.provider.Settings
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import com.google.weatherapp.data.model.WeatherEffectType
 import com.google.weatherapp.theme.*
@@ -26,17 +28,26 @@ import kotlin.math.sin
 fun WeatherEffectOverlay(
     effectType: WeatherEffectType,
     modifier: Modifier = Modifier,
-    intensity: Float = 1.0f
+    intensity: Float = 1.0f,
+    isPaused: Boolean = false
 ) {
     if (effectType == WeatherEffectType.OFF || effectType == WeatherEffectType.AUTO) return
 
-    val infiniteTransition = rememberInfiniteTransition(label = "atmospheric_canvas_transition")
+    val context = LocalContext.current
+    val isReducedMotion = remember(context) {
+        runCatching {
+            Settings.Global.getFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f
+        }.getOrDefault(false)
+    }
+    val animate = !isPaused && !isReducedMotion
+
     val needsFastPhase = effectType == WeatherEffectType.RAIN ||
         effectType == WeatherEffectType.THUNDERSTORM ||
         effectType == WeatherEffectType.SNOW
 
     // Hold State objects and read .value strictly inside Canvas draw lambda -> ZERO recompositions/sec!
-    val fastPhaseState = if (needsFastPhase) {
+    val infiniteTransition = if (animate) rememberInfiniteTransition(label = "atmospheric_canvas_transition") else null
+    val fastPhaseState = if (animate && infiniteTransition != null && needsFastPhase) {
         infiniteTransition.animateFloat(
             initialValue = 0f,
             targetValue = 1f,
@@ -50,15 +61,19 @@ fun WeatherEffectOverlay(
         null
     }
 
-    val slowPhaseState = infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 30000, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "slow_weather_phase"
-    )
+    val slowPhaseState = if (animate && infiniteTransition != null) {
+        infiniteTransition.animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 30000, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "slow_weather_phase"
+        )
+    } else {
+        null
+    }
 
     val density = LocalDensity.current
     val strokeBgPx = with(density) { EffectTokens.RainStrokeBg.toPx() }
@@ -82,7 +97,7 @@ fun WeatherEffectOverlay(
     val cloudHeightPx = with(density) { EffectTokens.CloudBandHeight.toPx() }
 
     Canvas(modifier = modifier.fillMaxSize()) {
-        val slowPhase = slowPhaseState.value
+        val slowPhase = slowPhaseState?.value ?: 0.25f
         val fastPhase = fastPhaseState?.value ?: 0f
         when (effectType) {
             WeatherEffectType.CLEAR_DAY -> drawClearDayAtmosphere(
@@ -378,7 +393,8 @@ private fun DrawScope.drawParallaxRainAtmosphere(
         )
     }
 
-    // Layer 2: Background delicate micro-mist streaks (soft transparent edges)
+    // Layer 2: Background delicate micro-mist streaks (zero per-streak shader allocs)
+    val bgColor = RainStreakBackground.copy(alpha = (0.14f * intensity).coerceIn(0f, 1f))
     for (i in 0 until 18) {
         val progress = (fastPhase + (i * 0.173f)) % 1f
         val xStart = width * ((i * 0.137f) % 1.15f) - progress * width * slantRatio
@@ -387,15 +403,7 @@ private fun DrawScope.drawParallaxRainAtmosphere(
         val yEnd = yStart + lenBgPx
 
         drawLine(
-            brush = Brush.linearGradient(
-                colors = listOf(
-                    Transparent,
-                    RainStreakBackground.copy(alpha = (0.16f * intensity).coerceIn(0f, 1f)),
-                    Transparent
-                ),
-                start = Offset(xStart, yStart),
-                end = Offset(xEnd, yEnd)
-            ),
+            color = bgColor,
             start = Offset(xStart, yStart),
             end = Offset(xEnd, yEnd),
             strokeWidth = strokeBgPx,
@@ -403,7 +411,8 @@ private fun DrawScope.drawParallaxRainAtmosphere(
         )
     }
 
-    // Layer 3: Midground rain streaks with gentle gradient tail
+    // Layer 3: Midground rain streaks
+    val midColor = RainStreakMidground.copy(alpha = (0.26f * intensity).coerceIn(0f, 1f))
     for (i in 0 until 14) {
         val progress = (fastPhase * 2f + (i * 0.219f)) % 1f
         val xStart = width * ((i * 0.193f) % 1.15f) - progress * width * slantRatio
@@ -412,15 +421,7 @@ private fun DrawScope.drawParallaxRainAtmosphere(
         val yEnd = yStart + lenMidPx
 
         drawLine(
-            brush = Brush.linearGradient(
-                colors = listOf(
-                    Transparent,
-                    RainStreakMidground.copy(alpha = (0.30f * intensity).coerceIn(0f, 1f)),
-                    Transparent
-                ),
-                start = Offset(xStart, yStart),
-                end = Offset(xEnd, yEnd)
-            ),
+            color = midColor,
             start = Offset(xStart, yStart),
             end = Offset(xEnd, yEnd),
             strokeWidth = strokeMidPx,
@@ -429,6 +430,7 @@ private fun DrawScope.drawParallaxRainAtmosphere(
     }
 
     // Layer 4: Sparse foreground soft droplets
+    val fgColor = RainStreakForeground.copy(alpha = (0.36f * intensity).coerceIn(0f, 1f))
     for (i in 0 until 6) {
         val progress = (fastPhase * 3f + (i * 0.311f)) % 1f
         val xStart = width * ((i * 0.271f) % 1.15f) - progress * width * slantRatio
@@ -437,14 +439,7 @@ private fun DrawScope.drawParallaxRainAtmosphere(
         val yEnd = yStart + lenFgPx
 
         drawLine(
-            brush = Brush.linearGradient(
-                colors = listOf(
-                    Transparent,
-                    RainStreakForeground.copy(alpha = (0.42f * intensity).coerceIn(0f, 1f))
-                ),
-                start = Offset(xStart, yStart),
-                end = Offset(xEnd, yEnd)
-            ),
+            color = fgColor,
             start = Offset(xStart, yStart),
             end = Offset(xEnd, yEnd),
             strokeWidth = strokeFgPx,
@@ -555,26 +550,18 @@ private fun DrawScope.drawBokehSnowAtmosphere(
         )
     }
 
-    // 2. Foreground soft out-of-focus bokeh snow orbs
+    // 2. Foreground soft out-of-focus bokeh snow orbs (two concentric circles, zero per-orb Brush allocs)
+    val haloColor = SnowflakeBokehHalo.copy(alpha = (0.14f * intensity).coerceIn(0f, 1f))
+    val coreColor = SnowflakeCoreColor.copy(alpha = (0.34f * intensity).coerceIn(0f, 1f))
     for (i in 0 until 10) {
         val progress = (fastPhase + i * 0.29f) % 1f
         val sway = sin((progress + i * 0.5) * Math.PI * 2).toFloat() * 26f
         val x = (width * ((i * 0.23f + 0.11f) % 1f) + sway + width) % width
         val y = -snowBokehPx * 2f + progress * (height + snowBokehPx * 4f)
         val bokehR = snowBokehPx * (0.9f + (i % 3) * 0.35f)
+        val center = Offset(x, y)
 
-        drawCircle(
-            brush = Brush.radialGradient(
-                colors = listOf(
-                    SnowflakeCoreColor.copy(alpha = 0.38f * intensity),
-                    SnowflakeBokehHalo.copy(alpha = 0.14f * intensity),
-                    Transparent
-                ),
-                center = Offset(x, y),
-                radius = bokehR
-            ),
-            radius = bokehR,
-            center = Offset(x, y)
-        )
+        drawCircle(color = haloColor, radius = bokehR, center = center)
+        drawCircle(color = coreColor, radius = bokehR * 0.48f, center = center)
     }
 }
