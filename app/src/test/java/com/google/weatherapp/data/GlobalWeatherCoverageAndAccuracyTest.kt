@@ -301,7 +301,7 @@ class GlobalWeatherCoverageAndAccuracyTest {
 
         val now = LocalDateTime.of(2026, 11, 23, 14, 0)
         val minutelySnow = OpenMeteoMinutely15(
-            time = listOf("2026-11-23T14:02", "2026-11-23T14:17"),
+            time = listOf("2026-11-23T14:15", "2026-11-23T14:30"),
             precipitation = listOf(0.4, 0.0),
             precipitationProbability = listOf(85, 10),
             weatherCode = listOf(73, 3)

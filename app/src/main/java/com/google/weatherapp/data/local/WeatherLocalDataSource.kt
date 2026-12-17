@@ -271,17 +271,16 @@ class WeatherLocalDataSource(
             val zoneId = WeatherMapper.resolveZoneId(data.timezone)
             val nowZoned = referenceNow?.withZoneSameInstant(zoneId) ?: ZonedDateTime.now(zoneId)
             val nowLocalDate = nowZoned.toLocalDate()
-            val todayStr = "${nowLocalDate.monthValue}/${nowLocalDate.dayOfMonth}"
-            if (firstDaily.dateText == todayStr) {
+            val updatedAtMs = data.hero.lastUpdatedEpochMs
+            if (WeatherMapper.matchesDailyItemDate(firstDaily, nowLocalDate, updatedAtMs, zoneId)) {
                 return data
             }
             // Between 00:00 and 06:59 local time, Google's 07:00–07:00 meteorological day may
             // start on yesterday with today immediately following; treat that as fresh until 07:00.
             val yesterday = nowLocalDate.minusDays(1)
-            val yesterdayStr = "${yesterday.monthValue}/${yesterday.dayOfMonth}"
             val isValidEarlyMorningMetDay = nowZoned.hour < 7 &&
-                firstDaily.dateText == yesterdayStr &&
-                data.dailyList.any { it.dateText == todayStr }
+                WeatherMapper.matchesDailyItemDate(firstDaily, yesterday, updatedAtMs, zoneId) &&
+                data.dailyList.any { WeatherMapper.matchesDailyItemDate(it, nowLocalDate, updatedAtMs, zoneId) }
             if (!isValidEarlyMorningMetDay) {
                 return null
             }

@@ -111,7 +111,7 @@ class LocationClient(
             }
             if (!forceFresh && lastLocation != null && (now - lastLocation.time) in 0..maxAgeMs) {
                 val name = resolveLocationName(lastLocation.latitude, lastLocation.longitude)
-                val alt = if (lastLocation.hasAltitude()) lastLocation.altitude else null
+                val alt = extractTrustedMslAltitude(lastLocation)
                 val coords = Coordinates(lastLocation.latitude, lastLocation.longitude, name, alt)
                 saveCoordinates(coords)
                 return@withContext coords
@@ -132,7 +132,7 @@ class LocationClient(
             val resolvedLocation = currentLocation ?: lastLocation
             if (resolvedLocation != null) {
                 val name = resolveLocationName(resolvedLocation.latitude, resolvedLocation.longitude)
-                val alt = if (resolvedLocation.hasAltitude()) resolvedLocation.altitude else null
+                val alt = extractTrustedMslAltitude(resolvedLocation)
                 val coords = Coordinates(resolvedLocation.latitude, resolvedLocation.longitude, name, alt)
                 saveCoordinates(coords)
                 coords
@@ -210,6 +210,33 @@ class LocationClient(
             throw e
         } catch (_: Exception) {
             null
+        }
+    }
+
+    private fun extractTrustedMslAltitude(location: android.location.Location): Double? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return null
+        return resolveTrustedMslAltitude(
+            sdkInt = Build.VERSION.SDK_INT,
+            hasMslAltitude = location.hasMslAltitude(),
+            mslAltitudeMeters = location.mslAltitudeMeters,
+            hasMslAccuracy = location.hasMslAltitudeAccuracy(),
+            mslAccuracyMeters = location.mslAltitudeAccuracyMeters
+        )
+    }
+
+    companion object {
+        internal fun resolveTrustedMslAltitude(
+            sdkInt: Int,
+            hasMslAltitude: Boolean,
+            mslAltitudeMeters: Double,
+            hasMslAccuracy: Boolean,
+            mslAccuracyMeters: Float
+        ): Double? {
+            if (sdkInt < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return null
+            if (!hasMslAltitude || !hasMslAccuracy) return null
+            if (!mslAltitudeMeters.isFinite() || !mslAccuracyMeters.isFinite()) return null
+            if (mslAccuracyMeters <= 0f || mslAccuracyMeters > 25f) return null
+            return mslAltitudeMeters
         }
     }
 }

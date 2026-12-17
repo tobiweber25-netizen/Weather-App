@@ -161,11 +161,13 @@ class WeatherCacheTest {
     @Test
     fun testRegionalModelResolution() {
         val repo = com.google.weatherapp.data.repository.WeatherRepository()
-        // Standardized on "best_match" across all regions to preserve unsuffixed JSON keys and full 10-day forecasts
-        assertEquals("best_match", repo.resolveBestRegionalModels(40.7128, -74.0060))
-        assertEquals("best_match", repo.resolveBestRegionalModels(48.137, 11.575))
-        assertEquals("best_match", repo.resolveBestRegionalModels(48.8566, 2.3522))
-        assertEquals("best_match", repo.resolveBestRegionalModels(35.6762, 139.6503))
+        assertEquals("gfs_seamless", repo.resolveBestRegionalModels(40.7128, -74.0060))
+        assertEquals("icon_seamless", repo.resolveBestRegionalModels(48.137, 11.575))
+        assertEquals("meteofrance_seamless", repo.resolveBestRegionalModels(48.8566, 2.3522))
+        assertEquals("jma_seamless", repo.resolveBestRegionalModels(35.6762, 139.6503))
+        assertEquals("ukmo_seamless", repo.resolveBestRegionalModels(51.5074, -0.1278))
+        assertEquals("bom_access_global", repo.resolveBestRegionalModels(-33.8688, 151.2093))
+        assertEquals("best_match", repo.resolveBestRegionalModels(-26.2041, 28.0473))
     }
 
     @Test
@@ -183,9 +185,10 @@ class WeatherCacheTest {
         )
         assertNotNull(nowcast)
         assertTrue(nowcast!!.isPrecipitationImminent)
-        assertEquals(30, nowcast.nextPrecipitationOnsetMinutes)
+        // Open-Meteo 14:45 label covers [14:30..14:45), which starts 15 min after 14:15
+        assertEquals(15, nowcast.nextPrecipitationOnsetMinutes)
         assertEquals(4.8, nowcast.maxRateMmH, 0.1) // 1.2 mm in 15m = 4.8 mm/h
-        assertTrue(nowcast.summaryText.contains("Precipitation starting in ~30 min"))
+        assertTrue(nowcast.summaryText.contains("Rain starting in ~15 min"))
     }
 
     @Test

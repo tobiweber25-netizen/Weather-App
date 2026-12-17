@@ -350,17 +350,18 @@ class WeatherViewModelAndPagerSyncTest {
             elevation: Double?,
             models: String?,
             timezone: String,
-            forecastDays: Int
+            forecastDays: Int,
+            cellSelection: String
         ): OpenMeteoForecastResponse = responder(latitude, longitude)
 
         override suspend fun getMultiModelConsensus(
             latitude: Double,
             longitude: Double,
             hourly: String,
-            daily: String,
             models: String,
             timezone: String,
-            forecastDays: Int
+            forecastDays: Int,
+            cellSelection: String
         ): JsonObject = throw UnsupportedOperationException("No multi-model in stub")
     }
 

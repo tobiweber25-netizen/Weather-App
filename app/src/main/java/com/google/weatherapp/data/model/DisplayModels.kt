@@ -190,7 +190,8 @@ data class DailyItem(
     val nightWind: String = "",
     val isHumidityUnavailable: Boolean = false,
     val isCloudCoverUnavailable: Boolean = false,
-    val precipitationType: String? = null
+    val precipitationType: String? = null,
+    val isoDate: String? = null
 ) {
     val hourlyList: List<HourlyItem> get() = hourlyForecast ?: emptyList()
 }

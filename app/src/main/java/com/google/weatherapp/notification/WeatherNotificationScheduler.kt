@@ -680,18 +680,19 @@ object WeatherNotificationScheduler {
         data: WeatherDashboardData,
         referenceNow: java.time.ZonedDateTime? = null
     ): Boolean {
-        val first = data.dailyList.firstOrNull()?.dateText ?: return false
+        val first = data.dailyList.firstOrNull() ?: return false
         val zone = WeatherMapper.resolveZoneId(data.timezone)
         val nowZoned = referenceNow?.withZoneSameInstant(zone) ?: java.time.ZonedDateTime.now(zone)
         val today = nowZoned.toLocalDate()
-        val todayStr = "${today.monthValue}/${today.dayOfMonth}"
-        if (first == todayStr) return true
+        val updatedAtMs = data.hero.lastUpdatedEpochMs
+        if (WeatherMapper.matchesDailyItemDate(first, today, updatedAtMs, zone)) return true
         // Between 00:00 and 06:59 local time, Google's 07:00–07:00 meteorological day may still
         // place yesterday at index 0 with today immediately following.
         if (nowZoned.hour < 7) {
             val yesterday = today.minusDays(1)
-            val yesterdayStr = "${yesterday.monthValue}/${yesterday.dayOfMonth}"
-            if (first == yesterdayStr && data.dailyList.any { it.dateText == todayStr }) {
+            if (WeatherMapper.matchesDailyItemDate(first, yesterday, updatedAtMs, zone) &&
+                data.dailyList.any { WeatherMapper.matchesDailyItemDate(it, today, updatedAtMs, zone) }
+            ) {
                 return true
             }
         }

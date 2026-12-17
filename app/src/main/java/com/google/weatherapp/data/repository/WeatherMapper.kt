@@ -41,7 +41,8 @@ internal object WeatherMapper {
         globalOfficialAlerts: List<OfficialWeatherAlert> = emptyList(),
         fallbackTimezone: String? = null,
         referenceNow: ZonedDateTime? = null,
-        liveSatellite: LiveSatelliteStormObservation? = null
+        liveSatellite: LiveSatelliteStormObservation? = null,
+        userMslAltitudeMeters: Double? = null
     ): WeatherDashboardData {
         val zoneId = resolveBestZoneId(
             current.timeZone?.id,
@@ -51,6 +52,7 @@ internal object WeatherMapper {
         )
         val timezoneId = zoneId.id
         val promotedModel = omConsensus?.promotedRegionalModelId
+        val coastalDamped = omConsensus?.coastalDampedModels ?: emptySet()
         val nowZoned = referenceNow?.withZoneSameInstant(zoneId) ?: ZonedDateTime.now(zoneId)
         val locationToday = nowZoned.toLocalDate()
         val currentLocalDateHour = nowZoned.toLocalDateTime().truncatedTo(ChronoUnit.HOURS)
@@ -78,35 +80,70 @@ internal object WeatherMapper {
 
         // Current temperature (lead = 0h): anchor strongly to live station-blended Google Current (78%)
         // while gently cross-checking against multi-model Open-Meteo consensus (22%).
-        val gTemp = current.temperature?.degrees
+        val gTemp = extractGoogleTempCelsius(current.temperature)
         val omTemp = omForecast?.current?.temperature2m
         val currentOmModels: Map<String, Double> = buildCurrentModelMap(
             omCurrentTemp = omTemp,
             consensusSlot = currentConsensusSlot
         )
-        val blendedCurrentTempDouble = WeatherConsensus.blendConsensusTemperature(
+        val rawCurrentTempDouble = WeatherConsensus.blendConsensusTemperature(
             googleTemp = gTemp,
             modelTemps = currentOmModels,
             leadHours = 0,
-            promotedRegionalModelId = promotedModel
+            promotedRegionalModelId = promotedModel,
+            coastalDampedModels = coastalDamped
         ) ?: gTemp ?: omTemp ?: omHourlyByDateHour[nowHourKey]?.temp
             ?: throw IllegalStateException("No current temperature available for this location")
-        val blendedCurrentTemp = blendedCurrentTempDouble.roundToInt()
 
         val rawHumidity = current.relativeHumidity
             ?: omForecast?.current?.relativeHumidity2m
             ?: omHourlyByDateHour[nowHourKey]?.humidity
         val humidity = rawHumidity ?: -1
         val effectiveHumidityForPhysics = rawHumidity ?: 50
-        val windSpeed = current.wind?.speed?.value?.roundToInt()
-            ?: omForecast?.current?.windSpeed10m?.roundToInt()
-            ?: 0
 
-        val gFeels = current.feelsLikeTemperature?.degrees
-        val omFeels = omForecast?.current?.apparentTemperature
+        val gWindKmH = extractGoogleWindKmH(current.wind?.speed)
+        val currentOmWindMap = currentConsensusSlot?.windSpeedByModel?.takeIf { it.isNotEmpty() }
+            ?: omForecast?.current?.windSpeed10m?.let { mapOf(WeatherConsensus.MODEL_BEST_MATCH to it) }
+            ?: emptyMap()
+        val windSpeed = WeatherConsensus.blendConsensusWindSpeed(
+            googleWindKmH = gWindKmH,
+            modelWindsKmH = currentOmWindMap,
+            leadHours = 0,
+            promotedRegionalModelId = promotedModel
+        )?.roundToInt() ?: 0
+
+        val currentElevAdj = WeatherConsensus.computeElevationTempAdjustmentC(
+            userMslMeters = userMslAltitudeMeters,
+            modelDemMeters = omForecast?.elevation,
+            relativeHumidityPercent = rawHumidity,
+            precipitationMm = extractGooglePrecipMm(current.precipitation) ?: omForecast?.current?.precipitation ?: 0.0,
+            windSpeedKmH = windSpeed.toDouble(),
+            isDaytime = isDay,
+            cloudCoverPercent = current.cloudCover ?: omForecast?.current?.cloudCover
+        )
+        val blendedCurrentTempDouble = rawCurrentTempDouble + currentElevAdj
+        val blendedCurrentTemp = blendedCurrentTempDouble.roundToInt()
+
+        val currentWindDeg = current.wind?.direction?.degrees ?: omForecast?.current?.windDirection10m
+        val prev3hDir = omHourlyByDateHour[currentLocalDateHour.minusHours(3).format(HOUR_KEY_FORMATTER)]
+            ?.windDirection?.takeIf { it != "—" }?.let { cardinalToDegrees(it) }
+        val windShiftDeg = if (currentWindDeg != null && prev3hDir != null && windSpeed >= 8) {
+            val diff = abs(currentWindDeg - prev3hDir) % 360
+            if (diff > 180) 360 - diff else diff
+        } else {
+            null
+        }
+        val modelResiduals = WeatherConsensus.computeModelObservationResiduals(
+            observedTempC = gTemp,
+            modelCurrentTemps = currentOmModels,
+            windShiftDeg = windShiftDeg
+        )
+
+        val gFeels = extractGoogleTempCelsius(current.feelsLikeTemperature)
+        val omFeels = omForecast?.current?.apparentTemperature?.let { it + currentElevAdj }
         val blendedFeelsTemp = WeatherConsensus.computeSanitizedFeelsLike(
             actualTempC = blendedCurrentTempDouble,
-            googleFeelsC = gFeels,
+            googleFeelsC = gFeels?.let { it + currentElevAdj },
             omFeelsC = omFeels,
             humidityPercent = effectiveHumidityForPhysics,
             windKmH = windSpeed.toDouble(),
@@ -140,13 +177,25 @@ internal object WeatherMapper {
             else -> omDailyTimes.indexOf(locationToday.toString()).takeIf { it >= 0 } ?: 0
         }
 
-        val gHigh = todayForecast?.maxTemperature?.degrees
+        val gHigh = extractGoogleTempCelsius(todayForecast?.maxTemperature)
         val omHigh = omForecast?.daily?.temperature2mMax?.getOrNull(todayOmIdx)
-        val rawHighTemp = blendTemperatures(gHigh, omHigh) ?: blendedCurrentTemp
+        val rawHighTemp = WeatherConsensus.blendConsensusTemperature(
+            googleTemp = gHigh,
+            modelTemps = omHigh?.let { mapOf(WeatherConsensus.MODEL_BEST_MATCH to it) } ?: emptyMap(),
+            leadHours = 12,
+            promotedRegionalModelId = promotedModel,
+            coastalDampedModels = coastalDamped
+        )?.plus(currentElevAdj)?.roundToInt() ?: blendedCurrentTemp
 
-        val gLow = todayForecast?.minTemperature?.degrees
+        val gLow = extractGoogleTempCelsius(todayForecast?.minTemperature)
         val omLow = omForecast?.daily?.temperature2mMin?.getOrNull(todayOmIdx)
-        val rawLowTemp = blendTemperatures(gLow, omLow) ?: blendedCurrentTemp
+        val rawLowTemp = WeatherConsensus.blendConsensusTemperature(
+            googleTemp = gLow,
+            modelTemps = omLow?.let { mapOf(WeatherConsensus.MODEL_BEST_MATCH to it) } ?: emptyMap(),
+            leadHours = 24,
+            promotedRegionalModelId = promotedModel,
+            coastalDampedModels = coastalDamped
+        )?.plus(currentElevAdj)?.roundToInt() ?: blendedCurrentTemp
 
         val activeOmModelCount = when {
             omConsensus != null && omConsensus.activeModels.isNotEmpty() -> omConsensus.activeModels.size
@@ -259,7 +308,10 @@ internal object WeatherMapper {
                         omConsensus = omConsensus,
                         leadHours = 0,
                         fallbackTemp = blendedCurrentTemp,
-                        fallbackCondition = descText
+                        fallbackCondition = descText,
+                        modelResiduals = modelResiduals,
+                        userMslAltitudeMeters = userMslAltitudeMeters,
+                        modelDemMeters = omForecast?.elevation
                     )
                     built.add(
                         blendedItem.copy(
@@ -288,14 +340,24 @@ internal object WeatherMapper {
                             omConsensus = omConsensus,
                             leadHours = leadHours,
                             fallbackTemp = blendedCurrentTemp,
-                            fallbackCondition = descText
+                            fallbackCondition = descText,
+                            modelResiduals = modelResiduals,
+                            userMslAltitudeMeters = userMslAltitudeMeters,
+                            modelDemMeters = omForecast?.elevation
                         )
                     )
                 }
             }
             built
         } else {
-            extractNext24HoursFromOpenMeteo(omForecast, zoneId, omConsensus, nowZoned).mapIndexed { idx, item ->
+            extractNext24HoursFromOpenMeteo(
+                omForecast = omForecast,
+                zoneId = zoneId,
+                omConsensus = omConsensus,
+                referenceNow = nowZoned,
+                modelResiduals = modelResiduals,
+                userMslAltitudeMeters = userMslAltitudeMeters
+            ).mapIndexed { idx, item ->
                 if (idx == 0) {
                     item.copy(
                         tempDegrees = blendedCurrentTemp,
@@ -356,12 +418,14 @@ internal object WeatherMapper {
             omHourlyByDateHour[key]?.windGusts
         }.maxOrNull() ?: 0
         val maxGoogleGustNext24 = next24Hours.maxOfOrNull {
-            it.wind?.gust?.value?.roundToInt() ?: it.wind?.speed?.value?.roundToInt() ?: 0
+            extractGoogleWindKmH(it.wind?.gust)?.roundToInt()
+                ?: extractGoogleWindKmH(it.wind?.speed)?.roundToInt()
+                ?: 0
         } ?: 0
         val maxGustNext24 = maxOf(
             maxGoogleGustNext24,
             maxOmGustNext24,
-            current.wind?.gust?.value?.roundToInt() ?: 0,
+            extractGoogleWindKmH(current.wind?.gust)?.roundToInt() ?: 0,
             omForecast?.current?.windGusts10m?.roundToInt() ?: 0
         )
 
@@ -414,7 +478,10 @@ internal object WeatherMapper {
                 todayHoursFallback = hourlyItems,
                 currentLocalDateHour = currentLocalDateHour,
                 zoneId = zoneId,
-                locationToday = locationToday
+                locationToday = locationToday,
+                modelResiduals = modelResiduals,
+                userMslAltitudeMeters = userMslAltitudeMeters,
+                modelDemMeters = omForecast?.elevation
             )
 
             // Real AM (06-11), PM (12-17), and Night (18-23 + next 00-05) winds across all 10 days
@@ -423,7 +490,7 @@ internal object WeatherMapper {
                 hoursRange = 6..11,
                 gHours = gHours,
                 omHourly = omHourlyByDateHour,
-                fallbackSpeed = dayWind?.speed?.value?.roundToInt()
+                fallbackSpeed = extractGoogleWindKmH(dayWind?.speed)?.roundToInt()
                     ?: omForecast?.daily?.windSpeed10mMax?.getOrNull(omIdx)?.roundToInt() ?: 0,
                 fallbackDir = parseCardinal(
                     dayWind?.direction?.cardinal
@@ -435,7 +502,7 @@ internal object WeatherMapper {
                 hoursRange = 12..17,
                 gHours = gHours,
                 omHourly = omHourlyByDateHour,
-                fallbackSpeed = dayWind?.speed?.value?.roundToInt() ?: amWindData.first,
+                fallbackSpeed = extractGoogleWindKmH(dayWind?.speed)?.roundToInt() ?: amWindData.first,
                 fallbackDir = parseCardinal(dayWind?.direction?.cardinal ?: amWindData.second)
             )
             val nightWindData = extractPeriodWind(
@@ -443,7 +510,7 @@ internal object WeatherMapper {
                 hoursRange = 18..23,
                 gHours = gHours,
                 omHourly = omHourlyByDateHour,
-                fallbackSpeed = nightWind?.speed?.value?.roundToInt() ?: pmWindData.first,
+                fallbackSpeed = extractGoogleWindKmH(nightWind?.speed)?.roundToInt() ?: pmWindData.first,
                 fallbackDir = parseCardinal(nightWind?.direction?.cardinal ?: pmWindData.second)
             )
 
@@ -464,8 +531,8 @@ internal object WeatherMapper {
             val windowLowsByModel = computeOvernightWindowModelLows(localDate, omConsensus, omHourlyByDateHour)
             val hasAlignedOvernightWindow = windowLowsByModel.isNotEmpty()
 
-            val gMax = day.maxTemperature?.degrees
-            val gMin = day.minTemperature?.degrees
+            val gMax = extractGoogleTempCelsius(day.maxTemperature)
+            val gMin = extractGoogleTempCelsius(day.minTemperature)
             val omDailyMax = omForecast?.daily?.temperature2mMax?.getOrNull(omIdx)
             val omDailyMin = omForecast?.daily?.temperature2mMin?.getOrNull(omIdx)
 
@@ -485,10 +552,31 @@ internal object WeatherMapper {
             val hourlyMax = dayHourly.maxOfOrNull { it.tempDegrees }
             val hourlyMin = dayHourly.minOfOrNull { it.tempDegrees }
 
-            val rawBlendedMax = WeatherConsensus.blendConsensusTemperature(gMax, maxModelMap, leadHoursMidday, promotedModel)?.roundToInt()
-                ?: hourlyMax ?: rawHighTemp
-            val rawBlendedMin = WeatherConsensus.blendConsensusTemperature(gMin, minModelMap, leadHoursMidday + 12, promotedModel)?.roundToInt()
-                ?: hourlyMin ?: rawLowTemp
+            val dayElevAdj = WeatherConsensus.computeElevationTempAdjustmentC(
+                userMslMeters = userMslAltitudeMeters,
+                modelDemMeters = omForecast?.elevation,
+                relativeHumidityPercent = dayPeriod?.relativeHumidity,
+                precipitationMm = extractGooglePrecipMm(dayPeriod?.precipitation) ?: 0.0,
+                windSpeedKmH = pmWindData.first.toDouble(),
+                isDaytime = true,
+                cloudCoverPercent = dayPeriod?.cloudCover
+            )
+            val nightElevAdj = WeatherConsensus.computeElevationTempAdjustmentC(
+                userMslMeters = userMslAltitudeMeters,
+                modelDemMeters = omForecast?.elevation,
+                relativeHumidityPercent = nightPeriod?.relativeHumidity,
+                precipitationMm = extractGooglePrecipMm(nightPeriod?.precipitation) ?: 0.0,
+                windSpeedKmH = nightWindData.first.toDouble(),
+                isDaytime = false,
+                cloudCoverPercent = nightPeriod?.cloudCover
+            )
+
+            val rawBlendedMax = WeatherConsensus.blendConsensusTemperature(
+                gMax, maxModelMap, leadHoursMidday, promotedModel, coastalDamped
+            )?.plus(dayElevAdj)?.roundToInt() ?: hourlyMax ?: rawHighTemp
+            val rawBlendedMin = WeatherConsensus.blendConsensusTemperature(
+                gMin, minModelMap, leadHoursMidday + 12, promotedModel, coastalDamped
+            )?.plus(nightElevAdj)?.roundToInt() ?: hourlyMin ?: rawLowTemp
 
             // Bound daily high accurately without letting rolling past-24h history from yesterday
             // inflate morning highs after an overnight cold front.
@@ -639,28 +727,39 @@ internal object WeatherMapper {
                 ?: omForecast?.daily?.weatherCode?.getOrNull(omIdx)?.let { mapWmoCodeToCondition(it, false) }
                 ?: "Clear"
 
+            val wetHourAvgTemp = dayHourly
+                .filter { it.rainProbability >= 30 || it.precipitationMm >= 0.1 }
+                .takeIf { it.isNotEmpty() }
+                ?.map { it.tempDegrees.toDouble() }
+                ?.average()
+            val precipTempForCheck = when {
+                wetHourAvgTemp != null && (userMslAltitudeMeters != null && currentElevAdj <= -1.0) -> wetHourAvgTemp
+                userMslAltitudeMeters != null && dayElevAdj <= -1.0 -> ((blendedMax + blendedMin) / 2.0)
+                else -> blendedMax.toDouble()
+            }
             val precipTypeLabel = resolvePrecipitationType(
                 googleProbType = dayPeriod?.precipitation?.probability?.type ?: nightPeriod?.precipitation?.probability?.type,
                 conditionText = "$dayCond $nightCond",
                 wmoCode = omForecast?.daily?.weatherCode?.getOrNull(omIdx),
-                tempC = blendedMax.toDouble()
+                tempC = precipTempForCheck
             )
 
-            val rawFeelsMax = blendTemperatures(
-                day.feelsLikeMaxTemperature?.degrees,
-                omForecast?.daily?.apparentTemperatureMax?.getOrNull(omIdx)
-            ) ?: blendedMax
-            val rawFeelsMin = blendTemperatures(
-                day.feelsLikeMinTemperature?.degrees,
-                omForecast?.daily?.apparentTemperatureMin?.getOrNull(omIdx)
-            ) ?: blendedMin
-
-            // Avoid mutating hourly temperatures away from reality when aligned overnight low differs from morning min
-            val hourlyForDetail = if (hasAlignedOvernightWindow) {
-                dayHourly
-            } else {
-                alignHourlyExtremes(dayHourly, blendedMax, blendedMin)
-            }
+            val rawFeelsMax = WeatherConsensus.blendConsensusTemperature(
+                googleTemp = extractGoogleTempCelsius(day.feelsLikeMaxTemperature)?.plus(dayElevAdj),
+                modelTemps = omForecast?.daily?.apparentTemperatureMax?.getOrNull(omIdx)
+                    ?.let { mapOf(WeatherConsensus.MODEL_BEST_MATCH to (it + dayElevAdj)) } ?: emptyMap(),
+                leadHours = leadHoursMidday,
+                promotedRegionalModelId = promotedModel,
+                coastalDampedModels = coastalDamped
+            )?.roundToInt() ?: blendedMax
+            val rawFeelsMin = WeatherConsensus.blendConsensusTemperature(
+                googleTemp = extractGoogleTempCelsius(day.feelsLikeMinTemperature)?.plus(nightElevAdj),
+                modelTemps = omForecast?.daily?.apparentTemperatureMin?.getOrNull(omIdx)
+                    ?.let { mapOf(WeatherConsensus.MODEL_BEST_MATCH to (it + nightElevAdj)) } ?: emptyMap(),
+                leadHours = leadHoursMidday + 12,
+                promotedRegionalModelId = promotedModel,
+                coastalDampedModels = coastalDamped
+            )?.roundToInt() ?: blendedMin
 
             DailyItem(
                 dayLabel = dayLabel,
@@ -691,7 +790,7 @@ internal object WeatherMapper {
                 dayWindDirection = amWindData.second,
                 nightWindSpeedKmH = nightWindData.first,
                 nightWindDirection = nightWindData.second,
-                hourlyForecast = hourlyForDetail,
+                hourlyForecast = dayHourly,
                 confidencePercent = dayDispersion.confidencePercent,
                 modelSpreadDegrees = dayDispersion.modelSpreadDegrees,
                 dayRainProbability = blendedDayPop,
@@ -699,20 +798,14 @@ internal object WeatherMapper {
                 nightWind = nightWindStr,
                 isHumidityUnavailable = isDayHumidityUnavailable,
                 isCloudCoverUnavailable = isCloudCoverUnavailable,
-                precipitationType = precipTypeLabel
+                precipitationType = precipTypeLabel,
+                isoDate = localDate.toString()
             )
         }
 
         val highTemp = dailyItems.firstOrNull()?.maxTemp ?: maxOf(rawHighTemp, rawLowTemp, blendedCurrentTemp)
         val lowTemp = dailyItems.firstOrNull()?.minTemp ?: minOf(rawHighTemp, rawLowTemp, blendedCurrentTemp)
-
-        val todayHourly = dailyItems.firstOrNull()?.hourlyForecast.orEmpty()
-        val calibratedHourlyItems = calibrateRollingHourlyPeak(
-            hourlyList = hourlyItems,
-            todayHourly = todayHourly,
-            todayHigh = highTemp,
-            currentHour = currentLocalHour
-        )
+        val calibratedHourlyItems = hourlyItems
 
         val hero = HeroWeather(
             tempDegrees = blendedCurrentTemp,
@@ -750,7 +843,7 @@ internal object WeatherMapper {
         val todayTotalPrecipMm = roundOneDecimal(
             maxOf(
                 dailyItems.firstOrNull()?.precipitationMm ?: 0.0,
-                current.precipitation?.qpf?.quantity ?: 0.0
+                extractGooglePrecipMm(current.precipitation) ?: 0.0
             )
         )
 
@@ -764,7 +857,7 @@ internal object WeatherMapper {
             ?: uvVal
         val uvCat = categorizeUv(uvVal)
 
-        val rawDewPoint = current.dewPoint?.degrees?.roundToInt()
+        val rawDewPoint = extractGoogleTempCelsius(current.dewPoint)?.roundToInt()
             ?: omForecast?.current?.dewPoint2m?.roundToInt()
             ?: rawHumidity?.let { WeatherConsensus.computeDewPoint(blendedCurrentTempDouble, it) }
         val dewPoint = rawDewPoint ?: 0
@@ -774,7 +867,7 @@ internal object WeatherMapper {
             googleMsl = current.airPressure?.meanSeaLevelMillibars,
             omMsl = omForecast?.current?.pressureMsl,
             omSurface = omForecast?.current?.surfacePressure,
-            elevationMeters = omForecast?.elevation,
+            elevationMeters = userMslAltitudeMeters ?: omForecast?.elevation,
             tempC = blendedCurrentTempDouble
         )
 
@@ -857,11 +950,13 @@ internal object WeatherMapper {
         globalOfficialAlerts: List<OfficialWeatherAlert> = emptyList(),
         fallbackTimezone: String? = null,
         referenceNow: ZonedDateTime? = null,
-        liveSatellite: LiveSatelliteStormObservation? = null
+        liveSatellite: LiveSatelliteStormObservation? = null,
+        userMslAltitudeMeters: Double? = null
     ): WeatherDashboardData {
         val zoneId = resolveBestZoneId(omForecast.timezone, fallbackTimezone)
         val timezoneId = zoneId.id
         val promotedModel = omConsensus?.promotedRegionalModelId
+        val coastalDamped = omConsensus?.coastalDampedModels ?: emptySet()
         val nowZoned = referenceNow?.withZoneSameInstant(zoneId) ?: ZonedDateTime.now(zoneId)
         val locationToday = nowZoned.toLocalDate()
         val currentLocalDateHour = nowZoned.toLocalDateTime().truncatedTo(ChronoUnit.HOURS)
@@ -893,24 +988,45 @@ internal object WeatherMapper {
         val currentConsensusSlot = omConsensus?.hourlyByTime?.get(nowHourKey)
         val currentModelMap = buildCurrentModelMap(omCurrent?.temperature2m, currentConsensusSlot)
 
-        val currentTempDouble = WeatherConsensus.blendConsensusTemperature(
+        val rawCurrentTempDouble = WeatherConsensus.blendConsensusTemperature(
             googleTemp = null,
             modelTemps = currentModelMap,
             leadHours = 0,
-            promotedRegionalModelId = promotedModel
+            promotedRegionalModelId = promotedModel,
+            coastalDampedModels = coastalDamped
         ) ?: omCurrent?.temperature2m
             ?: omHourlyByDateHour[nowHourKey]?.temp
             ?: throw IllegalStateException("No current temperature available from Open-Meteo")
-        val currentTemp = currentTempDouble.roundToInt()
 
         val rawHumidity = omCurrent?.relativeHumidity2m ?: omHourlyByDateHour[nowHourKey]?.humidity
         val humidity = rawHumidity ?: -1
         val effectiveHumidityForPhysics = rawHumidity ?: 50
-        val windSpeed = omCurrent?.windSpeed10m?.roundToInt() ?: 0
+        val currentOmWindMap = currentConsensusSlot?.windSpeedByModel?.takeIf { it.isNotEmpty() }
+            ?: omCurrent?.windSpeed10m?.let { mapOf(WeatherConsensus.MODEL_BEST_MATCH to it) }
+            ?: emptyMap()
+        val windSpeed = WeatherConsensus.blendConsensusWindSpeed(
+            googleWindKmH = null,
+            modelWindsKmH = currentOmWindMap,
+            leadHours = 0,
+            promotedRegionalModelId = promotedModel
+        )?.roundToInt() ?: omCurrent?.windSpeed10m?.roundToInt() ?: 0
+
+        val currentElevAdj = WeatherConsensus.computeElevationTempAdjustmentC(
+            userMslMeters = userMslAltitudeMeters,
+            modelDemMeters = omForecast.elevation,
+            relativeHumidityPercent = rawHumidity,
+            precipitationMm = omCurrent?.precipitation ?: 0.0,
+            windSpeedKmH = windSpeed.toDouble(),
+            isDaytime = isDay,
+            cloudCoverPercent = omCurrent?.cloudCover
+        )
+        val currentTempDouble = rawCurrentTempDouble + currentElevAdj
+        val currentTemp = currentTempDouble.roundToInt()
+
         val feelsLike = WeatherConsensus.computeSanitizedFeelsLike(
             actualTempC = currentTempDouble,
             googleFeelsC = null,
-            omFeelsC = omCurrent?.apparentTemperature,
+            omFeelsC = omCurrent?.apparentTemperature?.plus(currentElevAdj),
             humidityPercent = effectiveHumidityForPhysics,
             windKmH = windSpeed.toDouble(),
             isDaytime = isDay
@@ -924,11 +1040,17 @@ internal object WeatherMapper {
             dayIndex = 0
         )
 
-        val rawHighTemp = omForecast.daily?.temperature2mMax?.firstOrNull()?.roundToInt() ?: currentTemp
-        val rawLowTemp = omForecast.daily?.temperature2mMin?.firstOrNull()?.roundToInt() ?: currentTemp
+        val rawHighTemp = omForecast.daily?.temperature2mMax?.firstOrNull()?.plus(currentElevAdj)?.roundToInt() ?: currentTemp
+        val rawLowTemp = omForecast.daily?.temperature2mMin?.firstOrNull()?.plus(currentElevAdj)?.roundToInt() ?: currentTemp
         val locationName = resolveHonestLocationName(resolvedLocationName, latitude, longitude)
 
-        val hourlyItems = extractNext24HoursFromOpenMeteo(omForecast, zoneId, omConsensus, nowZoned).mapIndexed { idx, item ->
+        val hourlyItems = extractNext24HoursFromOpenMeteo(
+            omForecast = omForecast,
+            zoneId = zoneId,
+            omConsensus = omConsensus,
+            referenceNow = nowZoned,
+            userMslAltitudeMeters = userMslAltitudeMeters
+        ).mapIndexed { idx, item ->
             if (idx == 0) item.copy(tempDegrees = currentTemp) else item
         }
 
@@ -983,20 +1105,38 @@ internal object WeatherMapper {
                 val key = slotLdt.format(HOUR_KEY_FORMATTER)
                 val slot = omHourlyByDateHour[key] ?: return@mapNotNull null
                 val lead = ChronoUnit.HOURS.between(currentLocalDateHour, slotLdt).toInt().coerceAtLeast(0)
-                val cTemp = omConsensus?.hourlyByTime?.get(key)?.tempsByModel
+                val cExact = omConsensus?.hourlyByTime?.get(key)
+                val cTemp = cExact?.tempsByModel
                 val cPrecip = lookupAlignedConsensusPrecip(slotLdt, omConsensus)
                 val alignedPrecipSlot = lookupAlignedPrecipSlot(slotLdt, omHourlyByDateHour)
-                val temp = if (!cTemp.isNullOrEmpty()) {
-                    WeatherConsensus.blendConsensusTemperature(null, cTemp, lead, promotedModel)?.roundToInt()
-                        ?: slot.temp?.roundToInt()
-                } else {
-                    slot.temp?.roundToInt()
-                } ?: return@mapNotNull null
                 val pop = blendHourlyPop(null, alignedPrecipSlot?.pop ?: slot.pop, cPrecip?.popByModel, lead, promotedModel)
                 val mm = blendHourlyPrecipMm(null, alignedPrecipSlot?.precipMm ?: slot.precipMm, cPrecip?.precipByModel, lead, promotedModel)
+                val slotWind = WeatherConsensus.blendConsensusWindSpeed(
+                    googleWindKmH = null,
+                    modelWindsKmH = cExact?.windSpeedByModel.orEmpty(),
+                    leadHours = lead,
+                    promotedRegionalModelId = promotedModel
+                )?.roundToInt() ?: slot.windSpeed
+                val elevAdj = WeatherConsensus.computeElevationTempAdjustmentC(
+                    userMslMeters = userMslAltitudeMeters,
+                    modelDemMeters = omForecast.elevation,
+                    relativeHumidityPercent = slot.humidity,
+                    precipitationMm = mm,
+                    windSpeedKmH = slotWind.toDouble(),
+                    isDaytime = slot.isDay,
+                    cloudCoverPercent = slot.cloudCover
+                )
+                val temp = if (!cTemp.isNullOrEmpty()) {
+                    WeatherConsensus.blendConsensusTemperature(null, cTemp, lead, promotedModel, coastalDamped)
+                        ?.plus(elevAdj)?.roundToInt()
+                        ?: slot.temp?.plus(elevAdj)?.roundToInt()
+                } else {
+                    slot.temp?.plus(elevAdj)?.roundToInt()
+                } ?: return@mapNotNull null
                 slot.toHourlyItem(String.format(Locale.US, "%02d:00", h), temp).copy(
                     rainProbability = pop,
-                    precipitationMm = roundOneDecimal(mm)
+                    precipitationMm = roundOneDecimal(mm),
+                    windSpeedKmH = slotWind
                 )
             }
 
@@ -1011,11 +1151,31 @@ internal object WeatherMapper {
 
             val hourlyMax = dayHours.maxOfOrNull { it.tempDegrees }
             val hourlyMin = dayHours.minOfOrNull { it.tempDegrees }
-            val rawDayMax = WeatherConsensus.blendConsensusTemperature(null, windowHighs, leadMidday, promotedModel)?.roundToInt()
-                ?: omForecast.daily?.temperature2mMax?.getOrNull(idx)?.roundToInt()
+            val dayElevAdj = WeatherConsensus.computeElevationTempAdjustmentC(
+                userMslMeters = userMslAltitudeMeters,
+                modelDemMeters = omForecast.elevation,
+                relativeHumidityPercent = matchingSlots.mapNotNull { it.humidity }.takeIf { it.isNotEmpty() }?.average()?.roundToInt(),
+                precipitationMm = dayHours.sumOf { it.precipitationMm },
+                windSpeedKmH = pmWind.first.toDouble(),
+                isDaytime = true,
+                cloudCoverPercent = matchingSlots.mapNotNull { it.cloudCover }.takeIf { it.isNotEmpty() }?.average()?.roundToInt()
+            )
+            val nightElevAdj = WeatherConsensus.computeElevationTempAdjustmentC(
+                userMslMeters = userMslAltitudeMeters,
+                modelDemMeters = omForecast.elevation,
+                relativeHumidityPercent = matchingSlots.mapNotNull { it.humidity }.takeIf { it.isNotEmpty() }?.average()?.roundToInt(),
+                precipitationMm = 0.0,
+                windSpeedKmH = nightWind.first.toDouble(),
+                isDaytime = false,
+                cloudCoverPercent = matchingSlots.mapNotNull { it.cloudCover }.takeIf { it.isNotEmpty() }?.average()?.roundToInt()
+            )
+            val rawDayMax = WeatherConsensus.blendConsensusTemperature(null, windowHighs, leadMidday, promotedModel, coastalDamped)
+                ?.plus(dayElevAdj)?.roundToInt()
+                ?: omForecast.daily?.temperature2mMax?.getOrNull(idx)?.plus(dayElevAdj)?.roundToInt()
                 ?: hourlyMax ?: rawHighTemp
-            val rawDayMin = WeatherConsensus.blendConsensusTemperature(null, windowLows, leadMidday + 12, promotedModel)?.roundToInt()
-                ?: omForecast.daily?.temperature2mMin?.getOrNull(idx)?.roundToInt()
+            val rawDayMin = WeatherConsensus.blendConsensusTemperature(null, windowLows, leadMidday + 12, promotedModel, coastalDamped)
+                ?.plus(nightElevAdj)?.roundToInt()
+                ?: omForecast.daily?.temperature2mMin?.getOrNull(idx)?.plus(nightElevAdj)?.roundToInt()
                 ?: hourlyMin ?: rawLowTemp
 
             val candidateMax = listOfNotNull(rawDayMax, hourlyMax, if (idx == 0) currentTemp else null).maxOrNull() ?: rawDayMax
@@ -1057,7 +1217,7 @@ internal object WeatherMapper {
                 googleProbType = null,
                 conditionText = dCond,
                 wmoCode = dCode,
-                tempC = dayMax.toDouble()
+                tempC = if (userMslAltitudeMeters != null && dayElevAdj <= -1.0) ((dayMax + dayMin) / 2.0) else dayMax.toDouble()
             )
 
             val dayDispersion = WeatherConsensus.computeMultiModelDispersion(
@@ -1078,8 +1238,8 @@ internal object WeatherMapper {
                 morningWind = formatPeriodWind("AM", amWind.first, amWind.second),
                 afternoonWind = formatPeriodWind("PM", pmWind.first, pmWind.second),
                 fullDateString = fullDateStr,
-                feelsLikeMaxTemp = omForecast.daily?.apparentTemperatureMax?.getOrNull(idx)?.roundToInt() ?: dayMax,
-                feelsLikeMinTemp = omForecast.daily?.apparentTemperatureMin?.getOrNull(idx)?.roundToInt() ?: dayMin,
+                feelsLikeMaxTemp = omForecast.daily?.apparentTemperatureMax?.getOrNull(idx)?.plus(dayElevAdj)?.roundToInt() ?: dayMax,
+                feelsLikeMinTemp = omForecast.daily?.apparentTemperatureMin?.getOrNull(idx)?.plus(nightElevAdj)?.roundToInt() ?: dayMin,
                 precipitationMm = roundOneDecimal(blendedPrecip),
                 uvIndex = uvVal,
                 uvCategory = categorizeUv(uvVal),
@@ -1094,7 +1254,7 @@ internal object WeatherMapper {
                 dayWindDirection = amWind.second,
                 nightWindSpeedKmH = nightWind.first,
                 nightWindDirection = nightWind.second,
-                hourlyForecast = if (hasAlignedOvernight) dayHours else alignHourlyExtremes(dayHours, dayMax, dayMin),
+                hourlyForecast = dayHours,
                 confidencePercent = dayDispersion.confidencePercent,
                 modelSpreadDegrees = dayDispersion.modelSpreadDegrees,
                 dayRainProbability = dayRainPop,
@@ -1102,20 +1262,14 @@ internal object WeatherMapper {
                 nightWind = formatPeriodWind("Night", nightWind.first, nightWind.second),
                 isHumidityUnavailable = isDayHumidityUnavailable,
                 isCloudCoverUnavailable = isDayCloudUnavailable,
-                precipitationType = precipTypeLabel
+                precipitationType = precipTypeLabel,
+                isoDate = localDate.toString()
             )
         }
 
         val highTemp = dailyItems.firstOrNull()?.maxTemp ?: maxOf(rawHighTemp, rawLowTemp, currentTemp)
         val lowTemp = dailyItems.firstOrNull()?.minTemp ?: minOf(rawHighTemp, rawLowTemp, currentTemp)
-
-        val todayHourly = dailyItems.firstOrNull()?.hourlyForecast.orEmpty()
-        val calibratedHourlyItems = calibrateRollingHourlyPeak(
-            hourlyList = hourlyItems,
-            todayHourly = todayHourly,
-            todayHigh = highTemp,
-            currentHour = currentLocalHour
-        )
+        val calibratedHourlyItems = hourlyItems
 
         val fallbackModelCount = omConsensus?.activeModels?.size?.coerceAtLeast(1) ?: 1
         val heroModelLabel = if (fallbackModelCount >= 3) {
@@ -1176,7 +1330,7 @@ internal object WeatherMapper {
             googleMsl = null,
             omMsl = omCurrent?.pressureMsl,
             omSurface = omCurrent?.surfacePressure,
-            elevationMeters = omForecast.elevation,
+            elevationMeters = userMslAltitudeMeters ?: omForecast.elevation,
             tempC = currentTempDouble
         )
         val rawDewPoint = omCurrent?.dewPoint2m?.roundToInt()
@@ -1603,7 +1757,7 @@ internal object WeatherMapper {
 
     private data class OmHourSlot(
         val temp: Double?,
-        val pop: Int,
+        val pop: Int?,
         val precipMm: Double,
         val windSpeed: Int,
         val windDirection: String,
@@ -1622,7 +1776,7 @@ internal object WeatherMapper {
         fun toHourlyItem(label: String, resolvedTemp: Int): HourlyItem = HourlyItem(
             hourLabel = label,
             tempDegrees = resolvedTemp,
-            rainProbability = pop,
+            rainProbability = pop ?: 0,
             iconUri = null,
             isDaytime = isDay,
             conditionText = conditionText,
@@ -1647,7 +1801,8 @@ internal object WeatherMapper {
             val isDay = (hourly.isDay?.getOrNull(i) ?: 1) == 1
             val rawCode = hourly.weatherCode?.getOrNull(i)
             val code = rawCode ?: 0
-            val pop = hourly.precipitationProbability?.getOrNull(i) ?: 0
+            val pop = hourly.precipitationProbability?.getOrNull(i)
+            val popVal = pop ?: 0
             val precip = hourly.precipitation?.getOrNull(i) ?: 0.0
             val windSpd = hourly.windSpeed10m?.getOrNull(i)?.roundToInt() ?: 0
             val windDir = hourly.windDirection10m?.getOrNull(i)?.let { degreesToCardinal(it) } ?: "—"
@@ -1665,10 +1820,10 @@ internal object WeatherMapper {
                 }
             }
             val stormProb = when {
-                code in 95..99 -> maxOf(pop, 60)
+                code in 95..99 -> maxOf(popVal, 60)
                 // High convective energy + active showers/rain -> moderate localized storm potential
-                cape != null && cape >= 1200.0 && (code in 80..82 || precip >= 1.0) && pop >= 40 ->
-                    minOf(pop, 45)
+                cape != null && cape >= 1200.0 && (code in 80..82 || precip >= 1.0) && popVal >= 40 ->
+                    minOf(popVal, 45)
                 else -> 0
             }
             result[tStr] = OmHourSlot(
@@ -1725,7 +1880,10 @@ internal object WeatherMapper {
         omConsensus: WeatherConsensus.MultiModelConsensusData?,
         leadHours: Int,
         fallbackTemp: Int,
-        fallbackCondition: String
+        fallbackCondition: String,
+        modelResiduals: Map<String, Double> = emptyMap(),
+        userMslAltitudeMeters: Double? = null,
+        modelDemMeters: Double? = null
     ): HourlyItem {
         val exactKey = slotDateTime?.format(HOUR_KEY_FORMATTER)
         val omExact = exactKey?.let { omHourlyByDateHour[it] }
@@ -1734,15 +1892,15 @@ internal object WeatherMapper {
         val consensusPrecip = lookupAlignedConsensusPrecip(slotDateTime, omConsensus)
 
         val promotedModel = omConsensus?.promotedRegionalModelId
-        val tempModels = consensusExact?.tempsByModel?.takeIf { it.isNotEmpty() }
+        val coastalDamped = omConsensus?.coastalDampedModels ?: emptySet()
+        val rawTempModels = consensusExact?.tempsByModel?.takeIf { it.isNotEmpty() }
             ?: omExact?.temp?.let { mapOf(WeatherConsensus.MODEL_BEST_MATCH to it) }
             ?: emptyMap()
-        val hTemp = WeatherConsensus.blendConsensusTemperature(
-            googleTemp = gItem.temperature?.degrees,
-            modelTemps = tempModels,
-            leadHours = leadHours,
-            promotedRegionalModelId = promotedModel
-        )?.roundToInt() ?: fallbackTemp
+        val anchoredTempModels = WeatherConsensus.applyDecayingResidualAnchor(
+            modelTemps = rawTempModels,
+            residuals = modelResiduals,
+            leadHours = leadHours
+        )
 
         val gPop = gItem.precipitation?.probability?.percent
         val hPop = blendHourlyPop(
@@ -1768,7 +1926,34 @@ internal object WeatherMapper {
             ?: fallbackCondition
 
         val hourIsDay = gItem.isDaytime ?: omExact?.isDay ?: ((slotDateTime?.hour ?: 12) in 6..18)
-        val hWindSpeed = gItem.wind?.speed?.value?.roundToInt() ?: omExact?.windSpeed ?: 0
+        val omWindMap = consensusExact?.windSpeedByModel?.takeIf { it.isNotEmpty() }
+            ?: omExact?.windSpeed?.let { mapOf(WeatherConsensus.MODEL_BEST_MATCH to it.toDouble()) }
+            ?: emptyMap()
+        val hWindSpeed = WeatherConsensus.blendConsensusWindSpeed(
+            googleWindKmH = extractGoogleWindKmH(gItem.wind?.speed),
+            modelWindsKmH = omWindMap,
+            leadHours = leadHours,
+            promotedRegionalModelId = promotedModel
+        )?.roundToInt() ?: 0
+
+        val elevAdj = WeatherConsensus.computeElevationTempAdjustmentC(
+            userMslMeters = userMslAltitudeMeters,
+            modelDemMeters = modelDemMeters,
+            relativeHumidityPercent = gItem.relativeHumidity ?: omExact?.humidity,
+            precipitationMm = hPrecipMm,
+            windSpeedKmH = hWindSpeed.toDouble(),
+            isDaytime = hourIsDay,
+            cloudCoverPercent = omExact?.cloudCover
+        )
+
+        val hTemp = WeatherConsensus.blendConsensusTemperature(
+            googleTemp = extractGoogleTempCelsius(gItem.temperature),
+            modelTemps = anchoredTempModels,
+            leadHours = leadHours,
+            promotedRegionalModelId = promotedModel,
+            coastalDampedModels = coastalDamped
+        )?.plus(elevAdj)?.roundToInt() ?: fallbackTemp
+
         val hUv = gItem.uvIndex ?: omExact?.uvIndex ?: 0
         val hHumidity = gItem.relativeHumidity ?: omExact?.humidity ?: 0
         val gStormProb = gItem.thunderstormProbability ?: (
@@ -1911,13 +2096,15 @@ internal object WeatherMapper {
             val perModel = LinkedHashMap<String, Int>()
             for (model in omConsensus.activeModels) {
                 val vals = keys.mapNotNull { omConsensus.hourlyByTime[it]?.popByModel?.get(model) }
-                if (vals.size >= 4) perModel[model] = vals.max()
+                if (vals.size >= 4) {
+                    perModel[model] = WeatherConsensus.aggregateHourlyPopToPeriodPop(vals)
+                }
             }
             if (perModel.isNotEmpty()) return perModel
         }
         val singleVals = keys.mapNotNull { omHourly[it]?.pop }
         return if (singleVals.size >= 4) {
-            mapOf(WeatherConsensus.MODEL_BEST_MATCH to singleVals.max())
+            mapOf(WeatherConsensus.MODEL_BEST_MATCH to WeatherConsensus.aggregateHourlyPopToPeriodPop(singleVals))
         } else {
             emptyMap()
         }
@@ -1937,14 +2124,16 @@ internal object WeatherMapper {
                 val preDawnVals = preDawnKeys.mapNotNull { omConsensus.hourlyByTime[it]?.popByModel?.get(model) }
                 if (preDawnVals.size < 4) continue
                 val eveningVals = eveningKeys.mapNotNull { omConsensus.hourlyByTime[it]?.popByModel?.get(model) }
-                perModel[model] = (eveningVals + preDawnVals).max()
+                perModel[model] = WeatherConsensus.aggregateHourlyPopToPeriodPop(eveningVals + preDawnVals)
             }
             if (perModel.isNotEmpty()) return perModel
         }
         val preDawnSingle = preDawnKeys.mapNotNull { omHourly[it]?.pop }
         if (preDawnSingle.size < 4) return emptyMap()
         val eveningSingle = eveningKeys.mapNotNull { omHourly[it]?.pop }
-        return mapOf(WeatherConsensus.MODEL_BEST_MATCH to (eveningSingle + preDawnSingle).max())
+        return mapOf(
+            WeatherConsensus.MODEL_BEST_MATCH to WeatherConsensus.aggregateHourlyPopToPeriodPop(eveningSingle + preDawnSingle)
+        )
     }
 
     /**
@@ -1991,8 +2180,8 @@ internal object WeatherMapper {
                 h.wind?.speed?.value != null
         }
         if (gPeriod.isNotEmpty()) {
-            val maxHour = gPeriod.maxBy { it.wind?.speed?.value ?: 0.0 }
-            val spd = maxHour.wind?.speed?.value?.roundToInt() ?: fallbackSpeed
+            val maxHour = gPeriod.maxBy { extractGoogleWindKmH(it.wind?.speed) ?: 0.0 }
+            val spd = extractGoogleWindKmH(maxHour.wind?.speed)?.roundToInt() ?: fallbackSpeed
             val dir = parseCardinal(maxHour.wind?.direction?.cardinal).takeIf { it != "—" } ?: fallbackDir
             return spd to dir
         }
@@ -2050,7 +2239,9 @@ internal object WeatherMapper {
         omForecast: OpenMeteoForecastResponse?,
         zoneId: ZoneId,
         omConsensus: WeatherConsensus.MultiModelConsensusData? = null,
-        referenceNow: ZonedDateTime? = null
+        referenceNow: ZonedDateTime? = null,
+        modelResiduals: Map<String, Double> = emptyMap(),
+        userMslAltitudeMeters: Double? = null
     ): List<HourlyItem> {
         val hourly = omForecast?.hourly ?: return emptyList()
         val times = hourly.time ?: return emptyList()
@@ -2064,6 +2255,7 @@ internal object WeatherMapper {
         }
         val map = parseOpenMeteoHourlyMap(hourly)
         val promotedModel = omConsensus?.promotedRegionalModelId
+        val coastalDamped = omConsensus?.coastalDampedModels ?: emptySet()
 
         return (0 until 24).mapNotNull { offset ->
             val tStr = times.getOrNull(startIndex + offset) ?: return@mapNotNull null
@@ -2073,17 +2265,35 @@ internal object WeatherMapper {
             val cExact = omConsensus?.hourlyByTime?.get(tStr)
             val cPrecip = lookupAlignedConsensusPrecip(slotLdt, omConsensus)
             val alignedPrecip = lookupAlignedPrecipSlot(slotLdt, map)
-            val temp = if (cExact != null && cExact.tempsByModel.isNotEmpty()) {
-                WeatherConsensus.blendConsensusTemperature(null, cExact.tempsByModel, offset, promotedModel)?.roundToInt()
-                    ?: slot.temp?.roundToInt()
-            } else {
-                slot.temp?.roundToInt()
-            } ?: return@mapNotNull null
             val pop = blendHourlyPop(null, alignedPrecip?.pop ?: slot.pop, cPrecip?.popByModel, offset, promotedModel)
             val mm = blendHourlyPrecipMm(null, alignedPrecip?.precipMm ?: slot.precipMm, cPrecip?.precipByModel, offset, promotedModel)
+            val windSpd = WeatherConsensus.blendConsensusWindSpeed(
+                googleWindKmH = null,
+                modelWindsKmH = cExact?.windSpeedByModel.orEmpty(),
+                leadHours = offset,
+                promotedRegionalModelId = promotedModel
+            )?.roundToInt() ?: slot.windSpeed
+            val elevAdj = WeatherConsensus.computeElevationTempAdjustmentC(
+                userMslMeters = userMslAltitudeMeters,
+                modelDemMeters = omForecast.elevation,
+                relativeHumidityPercent = slot.humidity,
+                precipitationMm = mm,
+                windSpeedKmH = windSpd.toDouble(),
+                isDaytime = slot.isDay,
+                cloudCoverPercent = slot.cloudCover
+            )
+            val temp = if (cExact != null && cExact.tempsByModel.isNotEmpty()) {
+                val anchored = WeatherConsensus.applyDecayingResidualAnchor(cExact.tempsByModel, modelResiduals, offset)
+                WeatherConsensus.blendConsensusTemperature(null, anchored, offset, promotedModel, coastalDamped)
+                    ?.plus(elevAdj)?.roundToInt()
+                    ?: slot.temp?.plus(elevAdj)?.roundToInt()
+            } else {
+                slot.temp?.plus(elevAdj)?.roundToInt()
+            } ?: return@mapNotNull null
             slot.toHourlyItem(label, temp).copy(
                 rainProbability = pop,
-                precipitationMm = roundOneDecimal(mm)
+                precipitationMm = roundOneDecimal(mm),
+                windSpeedKmH = windSpd
             )
         }
     }
@@ -2098,7 +2308,10 @@ internal object WeatherMapper {
         todayHoursFallback: List<HourlyItem>,
         currentLocalDateHour: LocalDateTime,
         zoneId: ZoneId,
-        locationToday: LocalDate = LocalDate.now(zoneId)
+        locationToday: LocalDate = LocalDate.now(zoneId),
+        modelResiduals: Map<String, Double> = emptyMap(),
+        userMslAltitudeMeters: Double? = null,
+        modelDemMeters: Double? = null
     ): List<HourlyItem> {
         val targetDate = localDate ?: day.displayDate?.let { parseDisplayDate(it, zoneId, locationToday) }
             ?: locationToday.plusDays(dayIdx.toLong())
@@ -2113,7 +2326,9 @@ internal object WeatherMapper {
                 it.displayDateTime.day == dayDay
         }
 
-        val fallbackTemp = day.maxTemperature?.degrees?.roundToInt() ?: 0
+        val fallbackTemp = extractGoogleTempCelsius(day.maxTemperature)?.roundToInt() ?: 0
+        val promotedModel = omConsensus?.promotedRegionalModelId
+        val coastalDamped = omConsensus?.coastalDampedModels ?: emptySet()
         val dayHours = (0..23).mapNotNull { h ->
             val hStr = String.format(Locale.US, "%02d:00", h)
             val slotLdt = targetDate.atTime(h, 0)
@@ -2132,24 +2347,44 @@ internal object WeatherMapper {
                     omConsensus = omConsensus,
                     leadHours = leadHours,
                     fallbackTemp = fallbackTemp,
-                    fallbackCondition = if ((gItem.precipitation?.probability?.percent ?: 0) > 30) "Scattered Showers" else "Clear"
+                    fallbackCondition = if ((gItem.precipitation?.probability?.percent ?: 0) > 30) "Scattered Showers" else "Clear",
+                    modelResiduals = modelResiduals,
+                    userMslAltitudeMeters = userMslAltitudeMeters,
+                    modelDemMeters = modelDemMeters
                 )
             } else if (omSlot != null) {
-                val promotedModel = omConsensus?.promotedRegionalModelId
                 val cExact = omConsensus?.hourlyByTime?.get(key)
                 val cPrecip = lookupAlignedConsensusPrecip(slotLdt, omConsensus)
                 val alignedPrecip = lookupAlignedPrecipSlot(slotLdt, omHourlyByDateHour)
-                val temp = if (cExact != null && cExact.tempsByModel.isNotEmpty()) {
-                    WeatherConsensus.blendConsensusTemperature(null, cExact.tempsByModel, leadHours, promotedModel)?.roundToInt()
-                        ?: omSlot.temp?.roundToInt()
-                } else {
-                    omSlot.temp?.roundToInt()
-                } ?: return@mapNotNull null
                 val pop = blendHourlyPop(null, alignedPrecip?.pop ?: omSlot.pop, cPrecip?.popByModel, leadHours, promotedModel)
                 val mm = blendHourlyPrecipMm(null, alignedPrecip?.precipMm ?: omSlot.precipMm, cPrecip?.precipByModel, leadHours, promotedModel)
+                val windSpd = WeatherConsensus.blendConsensusWindSpeed(
+                    googleWindKmH = null,
+                    modelWindsKmH = cExact?.windSpeedByModel.orEmpty(),
+                    leadHours = leadHours,
+                    promotedRegionalModelId = promotedModel
+                )?.roundToInt() ?: omSlot.windSpeed
+                val elevAdj = WeatherConsensus.computeElevationTempAdjustmentC(
+                    userMslMeters = userMslAltitudeMeters,
+                    modelDemMeters = modelDemMeters,
+                    relativeHumidityPercent = omSlot.humidity,
+                    precipitationMm = mm,
+                    windSpeedKmH = windSpd.toDouble(),
+                    isDaytime = omSlot.isDay,
+                    cloudCoverPercent = omSlot.cloudCover
+                )
+                val temp = if (cExact != null && cExact.tempsByModel.isNotEmpty()) {
+                    val anchored = WeatherConsensus.applyDecayingResidualAnchor(cExact.tempsByModel, modelResiduals, leadHours)
+                    WeatherConsensus.blendConsensusTemperature(null, anchored, leadHours, promotedModel, coastalDamped)
+                        ?.plus(elevAdj)?.roundToInt()
+                        ?: omSlot.temp?.plus(elevAdj)?.roundToInt()
+                } else {
+                    omSlot.temp?.plus(elevAdj)?.roundToInt()
+                } ?: return@mapNotNull null
                 omSlot.toHourlyItem(hStr, temp).copy(
                     rainProbability = pop,
-                    precipitationMm = roundOneDecimal(mm)
+                    precipitationMm = roundOneDecimal(mm),
+                    windSpeedKmH = windSpd
                 )
             } else {
                 null
@@ -2327,16 +2562,42 @@ internal object WeatherMapper {
         return hourlyList
     }
 
-    private fun parseDisplayDate(
+    internal fun parseDisplayDate(
         date: DisplayDate,
         zoneId: ZoneId,
         fallbackToday: LocalDate = LocalDate.now(zoneId)
     ): LocalDate? {
+        val month = date.month ?: return null
+        val day = date.day ?: return null
         return try {
-            LocalDate.of(date.year ?: fallbackToday.year, date.month ?: 1, date.day ?: 1)
+            LocalDate.of(date.year ?: fallbackToday.year, month, day)
         } catch (_: Exception) {
             null
         }
+    }
+
+    internal fun matchesDailyItemDate(
+        item: DailyItem,
+        targetDate: LocalDate,
+        dataUpdatedEpochMs: Long = 0L,
+        zoneId: ZoneId = ZoneId.systemDefault()
+    ): Boolean {
+        val iso = item.isoDate?.trim()
+        if (!iso.isNullOrEmpty()) {
+            return iso == targetDate.toString()
+        }
+        val parts = item.dateText.trim().split("/")
+        if (parts.size != 2) return false
+        val m = parts[0].toIntOrNull() ?: return false
+        val d = parts[1].toIntOrNull() ?: return false
+        if (m != targetDate.monthValue || d != targetDate.dayOfMonth) return false
+        if (dataUpdatedEpochMs > 0L) {
+            val anchorDate = Instant.ofEpochMilli(dataUpdatedEpochMs).atZone(zoneId).toLocalDate()
+            if (abs(ChronoUnit.DAYS.between(anchorDate, targetDate)) > 30L) {
+                return false
+            }
+        }
+        return true
     }
 
     private fun parseForecastHourDateTime(dt: DisplayDateTime?): LocalDateTime? {
@@ -2438,16 +2699,43 @@ internal object WeatherMapper {
         }
     }
 
+    internal fun extractGoogleTempCelsius(temp: Temperature?): Double? {
+        val deg = temp?.degrees ?: return null
+        return when (temp.unit?.trim()?.uppercase(Locale.US)) {
+            "FAHRENHEIT" -> (deg - 32.0) * 5.0 / 9.0
+            "KELVIN" -> deg - 273.15
+            else -> deg
+        }
+    }
+
+    internal fun extractGoogleWindKmH(speed: WindSpeed?): Double? {
+        val v = speed?.value ?: return null
+        return when (speed.unit?.trim()?.uppercase(Locale.US)) {
+            "MILES_PER_HOUR", "MPH" -> v * 1.60934
+            "METERS_PER_SECOND", "M_S" -> v * 3.6
+            "KNOTS" -> v * 1.852
+            else -> v
+        }
+    }
+
     internal fun extractGooglePrecipMm(precip: Precipitation?): Double? {
-        val liquid = precip?.qpf?.quantity
+        fun convertQpf(qpf: PrecipQuantity?): Double? {
+            val raw = qpf?.quantity ?: return null
+            return when (qpf.unit?.trim()?.uppercase(Locale.US)) {
+                "INCHES", "IN" -> raw * 25.4
+                "CENTIMETERS", "CM" -> raw * 10.0
+                else -> raw
+            }
+        }
+        val liquid = convertQpf(precip?.qpf)
         if (liquid != null) return liquid
         // Snow depth (snowQpf) is ~10-20x liquid water equivalent; only estimate liquid equivalent
         // via standard 10:1 ratio when Google omits qpf completely.
-        val snow = precip?.snowQpf?.quantity ?: return null
+        val snow = convertQpf(precip?.snowQpf) ?: return null
         return if (snow > 0.0) snow / 10.0 else 0.0
     }
 
-    private fun resolvePrecipitationType(
+    internal fun resolvePrecipitationType(
         googleProbType: String?,
         conditionText: String,
         wmoCode: Int?,
@@ -2463,7 +2751,11 @@ internal object WeatherMapper {
         val lowerCond = conditionText.lowercase(Locale.US)
         if (lowerCond.contains("snow") || lowerCond.contains("blizzard") || lowerCond.contains("flurr")) return "SNOW"
         if (lowerCond.contains("freezing") || lowerCond.contains("sleet") || lowerCond.contains("ice")) return "ICE"
-        if (tempC != null && tempC <= 0.0 && (lowerCond.contains("shower") || lowerCond.contains("precip"))) return "SNOW"
+        if (tempC != null && tempC <= 0.5 &&
+            (lowerCond.contains("rain") || lowerCond.contains("drizzle") || lowerCond.contains("shower") || lowerCond.contains("precip"))
+        ) {
+            return "SNOW"
+        }
         return "RAIN"
     }
 
@@ -2594,7 +2886,8 @@ internal object WeatherMapper {
         val intervals = mutableListOf<MinutelyPrecipInterval>()
         for (i in times.indices) {
             val tStr = times[i]
-            val slotTime = try {
+            // Open-Meteo minutely_15 timestamps mark the END of the preceding 15-min accumulation [T-15m, T).
+            val intervalEnd = try {
                 if (hasIsoTimezoneOffset(tStr)) {
                     OffsetDateTime.parse(tStr).atZoneSameInstant(zoneId).toLocalDateTime().truncatedTo(ChronoUnit.MINUTES)
                 } else {
@@ -2604,13 +2897,14 @@ internal object WeatherMapper {
                 null
             } ?: continue
 
-            if (slotTime.isBefore(now)) continue
+            if (!intervalEnd.isAfter(now)) continue
 
+            val intervalStart = intervalEnd.minusMinutes(15)
             val precipMm = precips.getOrNull(i) ?: 0.0
             val pop = pops.getOrNull(i) ?: if (precipMm >= 0.1) 80 else 0
             val code = codes.getOrNull(i) ?: 0
-            val minuteOffset = ChronoUnit.MINUTES.between(now, slotTime).toInt()
-            val label = slotTime.format(CLOCK_HHMM_FORMATTER)
+            val minuteOffset = ChronoUnit.MINUTES.between(now, intervalStart).toInt().coerceAtLeast(0)
+            val label = intervalStart.format(CLOCK_HHMM_FORMATTER)
             intervals.add(
                 MinutelyPrecipInterval(
                     minuteOffset = minuteOffset,
@@ -2663,7 +2957,7 @@ internal object WeatherMapper {
                 val onset = intervals[firstRainIdx].minuteOffset
                 val rate = roundOneDecimal(intervals[firstRainIdx].precipMm * 4.0)
                 onsetRateMmH = rate
-                Triple("Precipitation starting in ~$onset min (~$rate mm/h)", true, onset)
+                Triple("$precipWord starting in ~$onset min (~$rate mm/h)", true, onset)
             }
             else -> {
                 onsetRateMmH = 0.0

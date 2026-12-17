@@ -728,8 +728,9 @@ class DeepDebugRegressionTest {
 
         // 2. parsePrecipitationNowcast formats timeLabel from timezone-converted slotTime (not raw UTC string!)
         val nyZone = ZoneId.of("America/New_York")
+        // Open-Meteo 12:15Z & 12:30Z preceding intervals start at 12:00Z (07:00 EDT/EST) and 12:15Z (07:15)
         val offsetMinutely = OpenMeteoMinutely15(
-            time = listOf("2026-11-23T12:00:00Z", "2026-11-23T12:15:00Z"),
+            time = listOf("2026-11-23T12:15:00Z", "2026-11-23T12:30:00Z"),
             precipitation = listOf(0.5, 0.2),
             precipitationProbability = listOf(80, 70),
             weatherCode = listOf(61, 61)

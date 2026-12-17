@@ -19,9 +19,10 @@ class WeatherAccuracyAndTelemetryFixesTest {
     @Test
     fun testParsePrecipitationNowcastFutureIntervalsDynamicOffset() {
         val now = LocalDateTime.now(testZone).truncatedTo(java.time.temporal.ChronoUnit.MINUTES)
-        val t1 = now.plusMinutes(12).format(DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm"))
-        val t2 = now.plusMinutes(27).format(DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm"))
-        val t3 = now.plusMinutes(42).format(DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm"))
+        // Open-Meteo minutely_15 timestamps mark interval END ([T-15m, T)), so add +15m to get starts at +12, +27, +42
+        val t1 = now.plusMinutes(27).format(DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm"))
+        val t2 = now.plusMinutes(42).format(DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm"))
+        val t3 = now.plusMinutes(57).format(DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm"))
 
         val minutely = OpenMeteoMinutely15(
             time = listOf(t1, t2, t3),
@@ -575,5 +576,56 @@ class WeatherAccuracyAndTelemetryFixesTest {
         assertEquals("18:44", result.telemetry.sunsetTime)
         assertEquals(9, result.telemetry.maxUvIndex)
         assertEquals(SkyThemeType.OVERCAST, result.hero.skyTheme)
+    }
+
+    @Test
+    fun testMinutely15PrecedingIntervalActiveRainNullOmPopAndUnitValidation() {
+        // 1. At 14:02, Open-Meteo 14:15 slot covers active rain [14:00..14:15) -> must be activeNow (stopping, NOT "starting in 13 min")
+        val now = LocalDateTime.of(2026, 11, 20, 14, 2)
+        val minutely = OpenMeteoMinutely15(
+            time = listOf("2026-11-20T14:15", "2026-11-20T14:30", "2026-11-20T14:45"),
+            precipitation = listOf(0.8, 0.0, 0.0),
+            precipitationProbability = listOf(90, 10, 0),
+            weatherCode = listOf(61, 0, 0)
+        )
+        val activeNowcast = WeatherMapper.parsePrecipitationNowcast(minutely, testZone, referenceNow = now)!!
+        assertTrue(activeNowcast.isPrecipitationImminent)
+        assertNull("Active rain now must NOT report future onset", activeNowcast.nextPrecipitationOnsetMinutes)
+        assertEquals(13, activeNowcast.rainCessationMinutes)
+        assertTrue(activeNowcast.summaryText.startsWith("Rain stopping in ~13 min"))
+
+        // 2. Null Open-Meteo PoP must NOT be coerced to 0% and drag down Google's 80% PoP
+        val nowLdt = LocalDateTime.now(testZone)
+        val nowKey = nowLdt.format(DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:00", Locale.US))
+        val omNullPop = OpenMeteoForecastResponse(
+            timezone = "UTC",
+            hourly = OpenMeteoHourly(
+                time = listOf(nowKey),
+                temperature2m = listOf(20.0),
+                precipitationProbability = listOf(null),
+                precipitation = listOf(0.5),
+                weatherCode = listOf(61)
+            )
+        )
+        val gHour = ForecastHour(
+            displayDateTime = DisplayDateTime(nowLdt.year, nowLdt.monthValue, nowLdt.dayOfMonth, nowLdt.hour),
+            temperature = Temperature("CELSIUS", 20.0),
+            precipitation = Precipitation(probability = PrecipProbability(percent = 80), qpf = PrecipQuantity("MILLIMETERS", 1.0))
+        )
+        val mapped = WeatherMapper.mapEnsembleDashboardData(
+            current = CurrentConditionsResponse(temperature = Temperature("CELSIUS", 20.0), isDaytime = true),
+            hourly = HourlyForecastResponse(listOf(gHour)),
+            daily = DailyForecastResponse(listOf(ForecastDay(displayDate = DisplayDate(nowLdt.year, nowLdt.monthValue, nowLdt.dayOfMonth)))),
+            omForecast = omNullPop,
+            omAqi = null
+        )
+        assertEquals(80, mapped.hourlyList.first().rainProbability)
+
+        // 3. Google unit conversions & partial DisplayDate null safety
+        assertEquals(20.0, WeatherMapper.extractGoogleTempCelsius(Temperature("FAHRENHEIT", 68.0))!!, 0.01)
+        assertEquals(16.09, WeatherMapper.extractGoogleWindKmH(WindSpeed("MILES_PER_HOUR", 10.0))!!, 0.05)
+        assertEquals(25.4, WeatherMapper.extractGooglePrecipMm(Precipitation(qpf = PrecipQuantity("INCHES", 1.0)))!!, 0.01)
+        assertNull(WeatherMapper.parseDisplayDate(DisplayDate(2026, null, 15), testZone))
+        assertNull(WeatherMapper.parseDisplayDate(DisplayDate(2026, 6, null), testZone))
     }
 }

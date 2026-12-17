@@ -249,9 +249,9 @@ class WeatherConsensusAndAccuracyUpgradeTest {
         assertFalse("0.0 mm must never trigger imminent rain", parsed.isPrecipitationImminent)
         assertNull(parsed.nextPrecipitationOnsetMinutes)
 
-        // Wet slot 14 minutes in the future must NOT be labeled "active now"
+        // Wet slot starting 14 minutes in the future ([14:14..14:29) labeled 14:29) must NOT be labeled "active now"
         val futureWetMinutely = OpenMeteoMinutely15(
-            time = listOf("2026-11-20T14:14", "2026-11-20T14:29"),
+            time = listOf("2026-11-20T14:29", "2026-11-20T14:44"),
             precipitation = listOf(0.5, 2.0), // Onset rate = 2.0 mm/h, peak rate = 8.0 mm/h
             precipitationProbability = listOf(75, 90),
             weatherCode = listOf(61, 65)
@@ -264,11 +264,14 @@ class WeatherConsensusAndAccuracyUpgradeTest {
         val notif = WeatherSummaryFormatter.generateRainNowcastSummary(futureParsed, "Berlin")
         assertTrue("Expected onset rate ~2.0 mm/h in '${notif.conciseText}'", notif.conciseText.contains("Moderate rain") && notif.conciseText.contains("2.0 mm/h"))
 
-        // Regional coverage check
+        // Regional coverage check (expanded to UK, W. Europe, Japan, Canada)
         assertFalse(WeatherConsensus.hasNative15MinNowcast(-26.2041, 28.0473)) // Johannesburg
-        assertFalse(WeatherConsensus.hasNative15MinNowcast(51.5074, -0.1278))  // London
+        assertFalse(WeatherConsensus.hasNative15MinNowcast(-33.8688, 151.2093)) // Sydney
+        assertTrue(WeatherConsensus.hasNative15MinNowcast(51.5074, -0.1278))   // London
         assertTrue(WeatherConsensus.hasNative15MinNowcast(48.137, 11.575))     // Munich
         assertTrue(WeatherConsensus.hasNative15MinNowcast(40.7128, -74.0060))  // New York
+        assertTrue(WeatherConsensus.hasNative15MinNowcast(35.6762, 139.6503))  // Tokyo
+        assertTrue(WeatherConsensus.hasNative15MinNowcast(43.6532, -79.3832))  // Toronto
 
         // Short-term rain forecast in Johannesburg uses honest label
         val shortTerm = WeatherMapper.buildShortTermRainForecast(
@@ -414,5 +417,113 @@ class WeatherConsensusAndAccuracyUpgradeTest {
         assertEquals(22, shifted[0].tempDegrees)
         assertEquals("15:00", shifted[1].hourLabel)
         assertEquals("16:00", shifted[2].hourLabel)
+    }
+
+    @Test
+    fun testSymmetricTwoStageWeightsLead0GoogleOutlierGuardPromotionCapAndBelowSeaLevelPressure() {
+        // 1. Two-stage normalization: Google keeps exact 45% at lead 3h and 34% at lead 24h regardless of active NWP count
+        val twoModelTemps = mapOf(
+            WeatherConsensus.MODEL_ECMWF_IFS to 10.0,
+            WeatherConsensus.MODEL_UKMO to 10.0
+        )
+        val fiveModelTemps = mapOf(
+            WeatherConsensus.MODEL_ECMWF_IFS to 10.0,
+            WeatherConsensus.MODEL_ECMWF_AIFS to 10.0,
+            WeatherConsensus.MODEL_UKMO to 10.0,
+            WeatherConsensus.MODEL_ICON to 10.0,
+            WeatherConsensus.MODEL_GFS to 10.0
+        )
+        // Google = 20.0 (not outlier-damped here? wait: 10 vs 20 is +10°C > 3.5°C, so use 12.0 to avoid outlier guard)
+        val blendLead3Two = WeatherConsensus.blendConsensusTemperature(12.0, twoModelTemps, leadHours = 3)!!
+        val blendLead3Five = WeatherConsensus.blendConsensusTemperature(12.0, fiveModelTemps, leadHours = 3)!!
+        // Exact 0.45 * 12.0 + 0.55 * 10.0 = 10.9
+        assertEquals(10.9, blendLead3Two, 0.001)
+        assertEquals(10.9, blendLead3Five, 0.001)
+
+        val blendLead24 = WeatherConsensus.blendConsensusTemperature(12.0, fiveModelTemps, leadHours = 24)!!
+        // Exact 0.34 * 12.0 + 0.66 * 10.0 = 10.68
+        assertEquals(10.68, blendLead24, 0.001)
+
+        // Same symmetry for PoP even when AIFS omits PoP
+        val twoPops = mapOf(WeatherConsensus.MODEL_ECMWF_IFS to 20, WeatherConsensus.MODEL_UKMO to 20)
+        val blendedPop3h = WeatherConsensus.blendConsensusRainProbability(80, twoPops, leadHours = 3)!!
+        // 0.45 * 80 + 0.55 * 20 = 47
+        assertEquals(47, blendedPop3h)
+
+        // 2. lead=0 Google temperature >3.5°C outlier glitch gets dampened
+        val glitchedBlend = WeatherConsensus.blendConsensusTemperature(
+            googleTemp = 30.0,
+            modelTemps = mapOf(
+                WeatherConsensus.MODEL_ECMWF_IFS to 20.0,
+                WeatherConsensus.MODEL_UKMO to 20.0,
+                WeatherConsensus.MODEL_ICON to 20.0
+            ),
+            leadHours = 0
+        )!!
+        // Dampened Google weight = 0.78 * 0.5 = 0.39 -> 0.39*30 + 0.61*20 = 23.9 (instead of 27.8)
+        assertEquals(23.9, glitchedBlend, 0.05)
+
+        // 3. Regional promotion capped strictly at <= 48h
+        val promoted24 = WeatherConsensus.modelWeight(
+            WeatherConsensus.MODEL_GFS, leadHours = 24, promotedRegionalModelId = WeatherConsensus.MODEL_GFS
+        )
+        val unpromoted24 = WeatherConsensus.modelWeight(WeatherConsensus.MODEL_GFS, leadHours = 24)
+        assertTrue(promoted24 > unpromoted24)
+
+        val promoted72 = WeatherConsensus.modelWeight(
+            WeatherConsensus.MODEL_GFS, leadHours = 72, promotedRegionalModelId = WeatherConsensus.MODEL_GFS
+        )
+        val unpromoted72 = WeatherConsensus.modelWeight(WeatherConsensus.MODEL_GFS, leadHours = 72)
+        assertEquals(unpromoted72, promoted72, 0.0001)
+
+        // 4. Below-sea-level barometric pressure (Dead Sea -430m, Death Valley -86m)
+        val deadSeaMsl = WeatherConsensus.convertSurfacePressureToSeaLevel(
+            surfacePressureHpa = 1065.0,
+            elevationMeters = -430.0,
+            tempC = 25.0
+        )
+        assertTrue("Below-sea-level MSL pressure must be lower than surface pressure (~1015 hPa), got $deadSeaMsl", deadSeaMsl in 1010..1020)
+        assertEquals(1013, WeatherConsensus.convertSurfacePressureToSeaLevel(1013.2, 0.5, 20.0))
+        assertEquals(1013, WeatherConsensus.convertSurfacePressureToSeaLevel(1013.2, -0.5, 20.0))
+    }
+
+    @Test
+    fun testCorrelatedPeriodPopNullOmPopPreservedAndMicroclimateElevationDownscaling() {
+        // 1. Correlated 12h Period-PoP
+        val periodPop = WeatherConsensus.aggregateHourlyPopToPeriodPop(listOf(10, 20, 30, 20, 10, 0))
+        assertTrue("Expected correlated period PoP > 30% max hourly, got $periodPop", periodPop in 31..50)
+
+        // 2. Microclimate residual anchoring (tau=5h decay, +/-4C clamp, frontal-shift guard)
+        val residuals = WeatherConsensus.computeModelObservationResiduals(
+            observedTempC = 26.0,
+            modelCurrentTemps = mapOf(WeatherConsensus.MODEL_ECMWF_IFS to 20.0)
+        )
+        assertEquals(4.0, residuals[WeatherConsensus.MODEL_ECMWF_IFS]!!, 0.001) // clamped from +6.0 to +4.0
+        val anchored5h = WeatherConsensus.applyDecayingResidualAnchor(
+            modelTemps = mapOf(WeatherConsensus.MODEL_ECMWF_IFS to 20.0),
+            residuals = residuals,
+            leadHours = 5,
+            tauHours = 5.0
+        )
+        // 20.0 + 4.0 * exp(-1) = 21.47
+        assertEquals(21.47, anchored5h[WeatherConsensus.MODEL_ECMWF_IFS]!!, 0.05)
+
+        val frontalSuppressed = WeatherConsensus.computeModelObservationResiduals(
+            observedTempC = 26.0,
+            modelCurrentTemps = mapOf(WeatherConsensus.MODEL_ECMWF_IFS to 20.0),
+            pressureJump3hHpa = -4.0
+        )
+        assertTrue(frontalSuppressed.isEmpty())
+
+        // 3. Elevation downscaling (<80m ignored, daytime -6.5/km, moist -5.0/km, calm clear night -2.0/km)
+        assertEquals(0.0, WeatherConsensus.computeElevationTempAdjustmentC(1050.0, 1000.0), 0.001)
+        assertEquals(-6.5, WeatherConsensus.computeElevationTempAdjustmentC(2000.0, 1000.0, relativeHumidityPercent = 50, isDaytime = true), 0.01)
+        assertEquals(-5.0, WeatherConsensus.computeElevationTempAdjustmentC(2000.0, 1000.0, relativeHumidityPercent = 90, isDaytime = true), 0.01)
+        assertEquals(-2.0, WeatherConsensus.computeElevationTempAdjustmentC(2000.0, 1000.0, relativeHumidityPercent = 50, windSpeedKmH = 4.0, isDaytime = false, cloudCoverPercent = 10), 0.01)
+
+        // 4. Trusted MSL altitude gate (API 34+ & vertical accuracy <= 25m)
+        assertNull(com.google.weatherapp.location.LocationClient.resolveTrustedMslAltitude(33, true, 1500.0, true, 10f))
+        assertNull(com.google.weatherapp.location.LocationClient.resolveTrustedMslAltitude(34, true, 1500.0, true, 30f))
+        assertEquals(1500.0, com.google.weatherapp.location.LocationClient.resolveTrustedMslAltitude(34, true, 1500.0, true, 12f)!!, 0.001)
     }
 }

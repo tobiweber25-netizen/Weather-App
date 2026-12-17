@@ -203,11 +203,32 @@ class WeatherRepository(
     }
 
     internal fun resolveBestRegionalModels(latitude: Double, longitude: Double): String {
-        // Open-Meteo's "best_match" dynamically resolves the best high-resolution regional
-        // model (HRRR in North America, ICON-D2 in Central Europe, AROME in Western Europe,
-        // UKV in UK, JMA MSM in Japan, MET Norway in Nordics, HRDPS in Canada, ECMWF globally)
-        // while preserving standard non-suffixed JSON keys and full 10-day coverage.
-        return "best_match"
+        return when {
+            latitude in 50.5..53.8 && longitude in 3.0..7.5 -> WeatherConsensus.MODEL_KNMI
+            latitude in 41.0..51.5 && longitude in -5.5..9.5 -> WeatherConsensus.MODEL_METEOFRANCE
+            latitude in 36.0..47.2 && longitude in 6.5..18.8 -> WeatherConsensus.MODEL_ITALIA_METEO
+            latitude in 55.0..71.5 && longitude in 4.0..31.5 -> WeatherConsensus.MODEL_METNO
+            latitude in 49.5..61.0 && longitude in -11.0..2.0 -> WeatherConsensus.MODEL_UKMO
+            latitude in 45.5..55.5 && longitude in 5.5..16.5 -> WeatherConsensus.MODEL_ICON
+            latitude in 42.0..72.0 && longitude in -141.0..-52.0 -> WeatherConsensus.MODEL_GEM
+            latitude in 24.0..50.0 && longitude in -125.0..-66.5 -> WeatherConsensus.MODEL_GFS
+            latitude in 24.0..46.0 && longitude in 122.0..146.0 -> WeatherConsensus.MODEL_JMA
+            latitude in -44.0..-10.0 && longitude in 112.0..154.0 -> WeatherConsensus.MODEL_BOM
+            else -> WeatherConsensus.MODEL_BEST_MATCH
+        }
+    }
+
+    internal fun resolveConsensusModels(latitude: Double, longitude: Double): String {
+        val core = listOf(
+            WeatherConsensus.MODEL_ECMWF_IFS,
+            WeatherConsensus.MODEL_ECMWF_AIFS,
+            WeatherConsensus.MODEL_UKMO,
+            WeatherConsensus.MODEL_ICON,
+            WeatherConsensus.MODEL_GFS
+        )
+        val regional = resolveBestRegionalModels(latitude, longitude)
+        val combined = if (regional in core) core else listOf(regional) + core
+        return combined.joinToString(",")
     }
 
     suspend fun getWeatherData(
@@ -275,36 +296,37 @@ class WeatherRepository(
                         }
                     } ?: emptyList()
                 }
-                val regionalModels = resolveBestRegionalModels(latitude, longitude)
                 val useNativeMinutely = WeatherConsensus.hasNative15MinNowcast(latitude, longitude)
                 val openMeteoDeferred = async {
                     // Never pass raw phone GPS altitude (WGS84 / noisy / often 0.0 on network fixes):
                     // let Open-Meteo use its built-in 90m Copernicus terrain DEM to match Google Weather.
-                    safeCall("Open-Meteo regional") {
+                    safeCall("Open-Meteo primary") {
                         openMeteoService.getForecast(
                             latitude = latitude,
                             longitude = longitude,
                             minutely15 = if (useNativeMinutely) "precipitation,precipitation_probability,weather_code" else null,
-                            forecastMinutely15 = if (useNativeMinutely) 96 else null,
+                            forecastMinutely15 = if (useNativeMinutely) 16 else null,
                             elevation = null,
-                            models = regionalModels
+                            models = WeatherConsensus.MODEL_BEST_MATCH
                         )
                     } ?: safeCall("Open-Meteo default") {
                         openMeteoService.getForecast(
                             latitude = latitude,
                             longitude = longitude,
                             minutely15 = if (useNativeMinutely) "precipitation,precipitation_probability,weather_code" else null,
-                            forecastMinutely15 = if (useNativeMinutely) 96 else null,
+                            forecastMinutely15 = if (useNativeMinutely) 16 else null,
                             elevation = null
                         )
                     }
                 }
+                val consensusModels = resolveConsensusModels(latitude, longitude)
                 val consensusDeferred = async {
                     safeCall("Open-Meteo multi-model consensus") {
                         WeatherConsensus.parseMultiModelConsensus(
                             openMeteoService.getMultiModelConsensus(
                                 latitude = latitude,
-                                longitude = longitude
+                                longitude = longitude,
+                                models = consensusModels
                             )
                         )
                     }
@@ -370,7 +392,8 @@ class WeatherRepository(
                         sawsAlerts = sawsAlerts,
                         globalOfficialAlerts = globalOfficialAlerts,
                         fallbackTimezone = fallbackTimezone,
-                        liveSatellite = liveSatellite
+                        liveSatellite = liveSatellite,
+                        userMslAltitudeMeters = altitude
                     )
                     hasUsableOpenMeteo -> WeatherMapper.mapOpenMeteoFallbackDashboardData(
                         omForecast = omForecast!!,
@@ -383,7 +406,8 @@ class WeatherRepository(
                         sawsAlerts = sawsAlerts,
                         globalOfficialAlerts = globalOfficialAlerts,
                         fallbackTimezone = fallbackTimezone,
-                        liveSatellite = liveSatellite
+                        liveSatellite = liveSatellite,
+                        userMslAltitudeMeters = altitude
                     )
                     else -> throw IllegalStateException("Weather sources unavailable for this location")
                 }

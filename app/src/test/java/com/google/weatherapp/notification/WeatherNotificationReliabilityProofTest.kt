@@ -1545,10 +1545,10 @@ class WeatherNotificationReliabilityProofTest {
         val testZone = ZoneId.of("UTC")
         val fixedNow = java.time.LocalDateTime.of(2026, 10, 31, 12, 0)
         val times = listOf(
-            "2026-10-31T12:00", // +0 min (active now, 0.8mm)
-            "2026-10-31T12:15", // +15 min (active, 0.4mm)
-            "2026-10-31T12:30", // +30 min (stopping, 0.0mm, pop 10%)
-            "2026-10-31T12:45"
+            "2026-10-31T12:15", // [12:00..12:15) +0 min (active now, 0.8mm)
+            "2026-10-31T12:30", // [12:15..12:30) +15 min (active, 0.4mm)
+            "2026-10-31T12:45", // [12:30..12:45) +30 min (stopping, 0.0mm, pop 10%)
+            "2026-10-31T13:00"
         )
         val precips = listOf(0.8, 0.4, 0.0, 0.0)
         val pops = listOf(90, 70, 10, 0)

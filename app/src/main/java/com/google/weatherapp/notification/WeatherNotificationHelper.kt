@@ -111,14 +111,16 @@ object WeatherNotificationHelper {
         if (dailyList.isEmpty()) return null to null
         val zoneId = WeatherMapper.resolveZoneId(data.timezone)
         val todayDate = referenceDate ?: java.time.LocalDate.now(zoneId)
-        val todayStr = "${todayDate.monthValue}/${todayDate.dayOfMonth}"
         val tomorrowDate = todayDate.plusDays(1)
-        val tomorrowStr = "${tomorrowDate.monthValue}/${tomorrowDate.dayOfMonth}"
+        val updatedAtMs = data.hero.lastUpdatedEpochMs
 
-        val todayIdx = dailyList.indexOfFirst { it.dateText == todayStr }.takeIf { it >= 0 } ?: 0
+        val todayIdx = dailyList.indexOfFirst {
+            WeatherMapper.matchesDailyItemDate(it, todayDate, updatedAtMs, zoneId)
+        }.takeIf { it >= 0 } ?: 0
         val today = dailyList.getOrNull(todayIdx)
-        val tomorrow = dailyList.firstOrNull { it.dateText == tomorrowStr }
-            ?: dailyList.getOrNull(todayIdx + 1)
+        val tomorrow = dailyList.firstOrNull {
+            WeatherMapper.matchesDailyItemDate(it, tomorrowDate, updatedAtMs, zoneId)
+        } ?: dailyList.getOrNull(todayIdx + 1)
         return today to tomorrow
     }
 
