@@ -284,4 +284,24 @@ class WeatherNotificationSchedulerTest {
         assertEquals(WeatherNotificationWorker.FOREGROUND_NOTIFICATION_ID, info.notificationId)
         org.junit.Assert.assertNotNull(info.notification)
     }
+
+    @Test
+    fun testCustomQuietHours_MidnightWrappingSameDayAndDisabled() {
+        val zone = java.time.ZoneId.of("Europe/Berlin")
+        val t2315 = java.time.LocalDate.of(2026, 11, 2).atTime(23, 15).atZone(zone).toInstant().toEpochMilli()
+        val t0615 = java.time.LocalDate.of(2026, 11, 3).atTime(6, 15).atZone(zone).toInstant().toEpochMilli()
+        val t1400 = java.time.LocalDate.of(2026, 11, 2).atTime(14, 0).atZone(zone).toInstant().toEpochMilli()
+
+        // Custom midnight-wrapping quiet hours 23:00 -> 06:30
+        assertTrue(WeatherNotificationScheduler.isQuietHours(t2315, zone, startHour = 23, startMinute = 0, endHour = 6, endMinute = 30))
+        assertTrue(WeatherNotificationScheduler.isQuietHours(t0615, zone, startHour = 23, startMinute = 0, endHour = 6, endMinute = 30))
+        assertEquals(false, WeatherNotificationScheduler.isQuietHours(t1400, zone, startHour = 23, startMinute = 0, endHour = 6, endMinute = 30))
+
+        // Same-day window 13:00 -> 15:00
+        assertTrue(WeatherNotificationScheduler.isQuietHours(t1400, zone, startHour = 13, startMinute = 0, endHour = 15, endMinute = 0))
+        assertEquals(false, WeatherNotificationScheduler.isQuietHours(t2315, zone, startHour = 13, startMinute = 0, endHour = 15, endMinute = 0))
+
+        // Disabled quiet hours never suppress
+        assertEquals(false, WeatherNotificationScheduler.isQuietHours(t2315, zone, enabled = false))
+    }
 }

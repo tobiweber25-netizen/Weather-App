@@ -1651,7 +1651,7 @@ internal object WeatherMapper {
                 thunderstormProbability = stormProb,
                 title = stormTitle,
                 subtitle = stormDesc,
-                isVisible = true,
+                isVisible = stormRiskLevel != SeverityRiskLevel.LOW || activeSat != null,
                 peakHourLabel = effectivePeakLabel,
                 hourlyStormProbabilities = hourlyStormList,
                 officialAlerts = officialAlerts,
@@ -1699,8 +1699,10 @@ internal object WeatherMapper {
                 "MODERATE" -> SeverityRiskLevel.HIGH
                 "MINOR" -> SeverityRiskLevel.MODERATE
                 else -> when {
-                    title.contains("Warning", ignoreCase = true) -> SeverityRiskLevel.HIGH
-                    title.contains("Watch", ignoreCase = true) -> SeverityRiskLevel.MODERATE
+                    isAcuteLifeSafetyTitle(title) -> SeverityRiskLevel.SEVERE
+                    title.contains("Warning", ignoreCase = true) ||
+                        title.contains("Watch", ignoreCase = true) -> SeverityRiskLevel.HIGH
+                    title.contains("Advisory", ignoreCase = true) -> SeverityRiskLevel.MODERATE
                     else -> SeverityRiskLevel.LOW
                 }
             }
@@ -1741,18 +1743,73 @@ internal object WeatherMapper {
         }
     }
 
+    private fun isAcuteLifeSafetyTitle(title: String): Boolean {
+        val lower = title.lowercase(Locale.US)
+        return lower.contains("tornado") ||
+            lower.contains("thunderstorm") ||
+            lower.contains("hurricane") ||
+            lower.contains("tropical storm") ||
+            lower.contains("blizzard") ||
+            lower.contains("freezing rain") ||
+            lower.contains("ice storm") ||
+            lower.contains("flood") ||
+            lower.contains("tsunami") ||
+            lower.contains("storm surge") ||
+            lower.contains("avalanche")
+    }
+
+    private fun canonicalAlertMergeKey(alert: OfficialWeatherAlert): String {
+        val baseText = alert.title.ifBlank { alert.eventType }.lowercase(Locale.ROOT)
+        val stripped = baseText
+            .replace(Regex("\\b(yellow|orange|red|level\\s*\\d+|warning\\s+for|warning|alert|advisory|watch|statement)\\b"), " ")
+        val canonical = stripped.replace(Regex("[^\\p{L}\\p{Nd}]"), "")
+        if (canonical.isNotBlank()) return canonical
+        val fallback = (alert.eventType.ifBlank { alert.title }).lowercase(Locale.ROOT)
+            .replace(Regex("[^\\p{L}\\p{Nd}]"), "")
+        return fallback.ifBlank {
+            "${alert.source}|${alert.areaName}|${alert.description.take(40)}"
+        }
+    }
+
     internal fun mergeOfficialAlerts(
         vararg lists: List<OfficialWeatherAlert>
     ): List<OfficialWeatherAlert> {
-        return lists.flatMap { it }
-            .distinctBy { alert ->
-                val normTitle = alert.title.lowercase(Locale.ROOT).replace(Regex("[^\\p{L}\\p{Nd}]"), "")
-                val normEvent = alert.eventType.lowercase(Locale.ROOT).replace(Regex("[^\\p{L}\\p{Nd}]"), "")
-                normTitle.ifBlank { normEvent }.ifBlank {
-                    "${alert.source}|${alert.areaName}|${alert.description.take(40)}"
+        val all = lists.flatMap { it }
+        if (all.isEmpty()) return emptyList()
+
+        val groups = linkedMapOf<String, MutableList<OfficialWeatherAlert>>()
+        for (alert in all) {
+            val key = canonicalAlertMergeKey(alert)
+            groups.getOrPut(key) { mutableListOf() }.add(alert)
+        }
+
+        val merged = mutableListOf<OfficialWeatherAlert>()
+        for (bucket in groups.values) {
+            // Keep alerts with identical canonical names if their expiry windows are >6h apart
+            val timeBuckets = mutableListOf<MutableList<OfficialWeatherAlert>>()
+            for (candidate in bucket) {
+                val candExp = candidate.expiresEpochMs
+                val matchingBucket = timeBuckets.firstOrNull { sub ->
+                    val refExp = sub.firstNotNullOfOrNull { it.expiresEpochMs }
+                    candExp == null || refExp == null || kotlin.math.abs(candExp - refExp) <= 6 * 3600_000L
+                }
+                if (matchingBucket != null) {
+                    matchingBucket.add(candidate)
+                } else {
+                    timeBuckets.add(mutableListOf(candidate))
                 }
             }
-            .sortedByDescending { it.severity.ordinal }
+            for (sub in timeBuckets) {
+                val best = sub.maxWithOrNull(
+                    compareBy<OfficialWeatherAlert>(
+                        { it.severity.ordinal },
+                        { it.instruction.length + it.description.length + (if (it.expiresEpochMs != null) 100 else 0) }
+                    )
+                )
+                if (best != null) merged.add(best)
+            }
+        }
+        return merged.sortedByDescending { it.severity.ordinal }
     }
 
     private data class OmHourSlot(

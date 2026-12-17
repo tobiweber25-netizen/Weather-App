@@ -27,6 +27,7 @@ import com.google.weatherapp.widget.WeatherWidgetUpdater
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.time.Instant
@@ -44,6 +45,7 @@ object WeatherNotificationScheduler {
     private const val TAG = "WeatherNotif"
     private const val REQUEST_CODE_MORNING = 3001
     private const val REQUEST_CODE_EVENING = 3002
+    private val alertDispatchLock = Any()
 
     const val UNIQUE_WORK_MORNING = "weather_work_morning"
     const val UNIQUE_WORK_EVENING = "weather_work_evening"
@@ -423,26 +425,39 @@ object WeatherNotificationScheduler {
 
     fun isQuietHours(
         nowEpochMs: Long = System.currentTimeMillis(),
-        zoneId: ZoneId = ZoneId.systemDefault()
+        zoneId: ZoneId = ZoneId.systemDefault(),
+        startHour: Int = NotificationPreferences.DEFAULT_QUIET_START_HOUR,
+        startMinute: Int = NotificationPreferences.DEFAULT_QUIET_START_MINUTE,
+        endHour: Int = NotificationPreferences.DEFAULT_QUIET_END_HOUR,
+        endMinute: Int = NotificationPreferences.DEFAULT_QUIET_END_MINUTE,
+        enabled: Boolean = true
     ): Boolean {
+        if (!enabled) return false
         val localTime = Instant.ofEpochMilli(nowEpochMs).atZone(zoneId).toLocalTime()
-        val hour = localTime.hour
-        return hour >= 22 || hour < 7
+        val curMin = localTime.hour * 60 + localTime.minute
+        val startMin = startHour.coerceIn(0, 23) * 60 + startMinute.coerceIn(0, 59)
+        val endMin = endHour.coerceIn(0, 23) * 60 + endMinute.coerceIn(0, 59)
+        if (startMin == endMin) return false
+        return if (startMin > endMin) {
+            curMin >= startMin || curMin < endMin
+        } else {
+            curMin in startMin until endMin
+        }
     }
 
     /**
      * Anti-spam priority ladder & mutual suppression:
      * Severe Storm (Tier 1) > Heat/Freeze/Gale/Fog/TempDrop (Tier 2) > Rain Start/Stop (Tier 3) > AQI/UV (Tier 4).
-     * Quiet hours: 22:00 to 07:00 for non-emergency alerts (only imminent SEVERE storms exempt).
+     * Quiet hours: customizable (default 22:00 to 07:00) for non-emergency alerts (only imminent SEVERE storms exempt).
      */
     fun checkAndDispatchEventAlerts(
         context: Context,
         data: WeatherDashboardData,
         nowEpochMs: Long = System.currentTimeMillis()
-    ) {
+    ) = synchronized(alertDispatchLock) {
         val appContext = context.applicationContext
         val prefs = NotificationPreferences(appContext)
-        if (!prefs.isWeatherNotificationsEnabled) return
+        if (!prefs.isWeatherNotificationsEnabled) return@synchronized
 
         // When cached data is older than 45 min (e.g. offline trip), project today's and upcoming
         // hours' forecast forward from the saved 10-day forecast. Projection strips elapsed live
@@ -450,8 +465,8 @@ object WeatherNotificationScheduler {
         val lastUpdated = data.hero.lastUpdatedEpochMs
         val isAgedOffline = lastUpdated > 0L && (nowEpochMs - lastUpdated) > MAX_EVENT_ALERT_DATA_AGE_MS
         val effectiveData = if (isAgedOffline) {
-            if (!prefs.isOfflineForecastAlertsEnabled) return
-            OfflineForecastProjector.projectForOfflineUse(data, nowEpochMs) ?: return
+            if (!prefs.isOfflineForecastAlertsEnabled) return@synchronized
+            OfflineForecastProjector.projectForOfflineUse(data, nowEpochMs) ?: return@synchronized
         } else {
             data
         }
@@ -459,7 +474,15 @@ object WeatherNotificationScheduler {
         // Location zone drives sun-position logic (UV); the user's own clock drives quiet hours.
         val zoneId = WeatherMapper.resolveZoneId(effectiveData.timezone)
         val deviceZoneId = ZoneId.systemDefault()
-        val inQuietHours = isQuietHours(nowEpochMs, deviceZoneId)
+        val inQuietHours = isQuietHours(
+            nowEpochMs = nowEpochMs,
+            zoneId = deviceZoneId,
+            startHour = prefs.quietHoursStartHour,
+            startMinute = prefs.quietHoursStartMinute,
+            endHour = prefs.quietHoursEndHour,
+            endMinute = prefs.quietHoursEndMinute,
+            enabled = prefs.isQuietHoursEnabled
+        )
         val localHour = Instant.ofEpochMilli(nowEpochMs).atZone(zoneId).hour
 
         // =========================================================================
@@ -468,80 +491,84 @@ object WeatherNotificationScheduler {
         val alert = effectiveData.alert
         val isEmergencyStorm = isQuietHoursExemptSevereAlert(alert)
         val canFireStormNow = if (inQuietHours) {
-            isEmergencyStorm && prefs.canTriggerSevereAlert(nowEpochMs)
+            isEmergencyStorm && prefs.canTriggerSevereAlertFor(alert, nowEpochMs)
         } else {
             isSevereAlert(alert) &&
-                prefs.canTriggerSevereAlert(nowEpochMs) &&
+                prefs.canTriggerSevereAlertFor(alert, nowEpochMs) &&
                 (isEmergencyStorm || prefs.canTriggerNonEmergencyEventAlert(nowEpochMs))
         }
         if (canFireStormNow) {
             val sent = WeatherNotificationHelper.showSevereWeatherNotification(appContext, effectiveData)
             if (sent) {
-                prefs.lastSevereAlertEpochMs = nowEpochMs
-                prefs.lastAnyEventAlertEpochMs = nowEpochMs
-                return // Suppress all lower tiers
+                prefs.recordSevereAlertDelivered(alert, nowEpochMs)
+                return@synchronized // Suppress all lower tiers
             }
         }
 
-        // All non-emergency alerts are suppressed during quiet hours (22:00 - 07:00)
-        // and respect the global inter-alert cooldown & daily briefing buffer
-        if (inQuietHours || !prefs.canTriggerNonEmergencyEventAlert(nowEpochMs)) {
-            return
+        // All non-emergency alerts are suppressed during quiet hours
+        if (inQuietHours) {
+            return@synchronized
         }
+        val canFireGeneralNonEmergency = prefs.canTriggerNonEmergencyEventAlert(nowEpochMs)
 
         val dailyList = effectiveData.dailyList
-        if (dailyList.isEmpty()) return
+        if (dailyList.isEmpty()) return@synchronized
         val todayLocalDate = Instant.ofEpochMilli(nowEpochMs).atZone(zoneId).toLocalDate()
-        val todayDateStr = "${todayLocalDate.monthValue}/${todayLocalDate.dayOfMonth}"
-        val todayIdx = dailyList.indexOfFirst { it.dateText == todayDateStr }.takeIf { it >= 0 } ?: 0
-        val today = dailyList.getOrNull(todayIdx) ?: return
+        val todayIdx = dailyList.indexOfFirst {
+            WeatherMapper.matchesDailyItemDate(it, todayLocalDate, lastUpdated, zoneId)
+        }.takeIf { it >= 0 } ?: 0
+        val today = dailyList.getOrNull(todayIdx) ?: return@synchronized
         val tomorrow = dailyList.getOrNull(todayIdx + 1)
 
         // =========================================================================
         // TIER 2: Severe Hazards (Heat, Freeze, Gale, Dense Fog)
         // =========================================================================
-        // 1. Extreme Heat & Tropical Night
-        if (isExtremeHeatAlert(today, effectiveData.hero, localHour) && prefs.canTriggerHeatAlert(nowEpochMs)) {
-            val sent = WeatherNotificationHelper.showExtremeHeatNotification(appContext, effectiveData, localHour, todayLocalDate)
-            if (sent) {
-                prefs.lastHeatAlertEpochMs = nowEpochMs
-                prefs.lastAnyEventAlertEpochMs = nowEpochMs
-                return
+        if (canFireGeneralNonEmergency) {
+            // 1. Extreme Heat & Tropical Night
+            if (isExtremeHeatAlert(today, effectiveData.hero, localHour) && prefs.canTriggerHeatAlert(nowEpochMs)) {
+                val sent = WeatherNotificationHelper.showExtremeHeatNotification(appContext, effectiveData, localHour, todayLocalDate)
+                if (sent) {
+                    prefs.lastHeatAlertEpochMs = nowEpochMs
+                    prefs.lastAnyEventAlertEpochMs = nowEpochMs
+                    return@synchronized
+                }
             }
-        }
 
-        // 2. Frost, Freeze & Black Ice Hazard
-        if (isFreezeHazard(today, effectiveData.telemetry) && prefs.canTriggerFreezeAlert(nowEpochMs)) {
-            val sent = WeatherNotificationHelper.showFreezeHazardNotification(appContext, effectiveData, todayLocalDate)
-            if (sent) {
-                prefs.lastFreezeAlertEpochMs = nowEpochMs
-                prefs.lastAnyEventAlertEpochMs = nowEpochMs
-                return
+            // 2. Frost, Freeze & Black Ice Hazard
+            if (isFreezeHazard(today, effectiveData.telemetry) && prefs.canTriggerFreezeAlert(nowEpochMs)) {
+                val sent = WeatherNotificationHelper.showFreezeHazardNotification(appContext, effectiveData, todayLocalDate)
+                if (sent) {
+                    prefs.lastFreezeAlertEpochMs = nowEpochMs
+                    prefs.lastAnyEventAlertEpochMs = nowEpochMs
+                    return@synchronized
+                }
             }
-        }
 
-        // 3. Gale Gust & High Wind
-        if (isGaleWindAlert(effectiveData.telemetry, today, localHour) && prefs.canTriggerWindAlert(nowEpochMs)) {
-            val sent = WeatherNotificationHelper.showGaleWindNotification(appContext, effectiveData, localHour, todayLocalDate)
-            if (sent) {
-                prefs.lastWindAlertEpochMs = nowEpochMs
-                prefs.lastAnyEventAlertEpochMs = nowEpochMs
-                return
+            // 3. Gale Gust & High Wind
+            if (isGaleWindAlert(effectiveData.telemetry, today, localHour) && prefs.canTriggerWindAlert(nowEpochMs)) {
+                val sent = WeatherNotificationHelper.showGaleWindNotification(appContext, effectiveData, localHour, todayLocalDate)
+                if (sent) {
+                    prefs.lastWindAlertEpochMs = nowEpochMs
+                    prefs.lastAnyEventAlertEpochMs = nowEpochMs
+                    return@synchronized
+                }
             }
-        }
 
-        // 4. Dense Fog & Low Visibility (live telemetry only; cleared when offline)
-        if (!isAgedOffline && isDenseFogAlert(effectiveData.telemetry) && prefs.canTriggerFogAlert(nowEpochMs)) {
-            val sent = WeatherNotificationHelper.showDenseFogNotification(appContext, effectiveData)
-            if (sent) {
-                prefs.lastFogAlertEpochMs = nowEpochMs
-                prefs.lastAnyEventAlertEpochMs = nowEpochMs
-                return
+            // 4. Dense Fog & Low Visibility (live telemetry only; cleared when offline)
+            if (!isAgedOffline && isDenseFogAlert(effectiveData.telemetry) && prefs.canTriggerFogAlert(nowEpochMs)) {
+                val sent = WeatherNotificationHelper.showDenseFogNotification(appContext, effectiveData)
+                if (sent) {
+                    prefs.lastFogAlertEpochMs = nowEpochMs
+                    prefs.lastAnyEventAlertEpochMs = nowEpochMs
+                    return@synchronized
+                }
             }
         }
 
         // =========================================================================
         // TIER 3: Rain Events (Rain Start, Rain Cessation — live nowcast only)
+        // Exempt from daily briefing buffer so commute rain is never silenced after 07:30 briefing;
+        // Rain Clearing also bypasses a recent Rain Start global cooldown.
         // =========================================================================
         val elapsedMinutes = if (lastUpdated > 0L && nowEpochMs > lastUpdated) {
             ((nowEpochMs - lastUpdated) / 60_000L).toInt().coerceAtLeast(0)
@@ -550,69 +577,89 @@ object WeatherNotificationScheduler {
         }
         val rawNowcast = effectiveData.nowcast
         val adjustedNowcast = if (rawNowcast != null && elapsedMinutes > 0) {
+            val slotMinutes = if (rawNowcast.isHighRes15Min) 15 else 60
+            val elapsedSlots = elapsedMinutes / slotMinutes
+            val remainingIntervals = if (elapsedSlots > 0 && rawNowcast.intervals.isNotEmpty()) {
+                rawNowcast.intervals.drop(elapsedSlots)
+            } else {
+                rawNowcast.intervals
+            }
             rawNowcast.copy(
                 nextPrecipitationOnsetMinutes = rawNowcast.nextPrecipitationOnsetMinutes?.let { it - elapsedMinutes },
-                rainCessationMinutes = rawNowcast.rainCessationMinutes?.let { it - elapsedMinutes }
+                rainCessationMinutes = rawNowcast.rainCessationMinutes?.let { it - elapsedMinutes },
+                intervals = remainingIntervals
             )
         } else {
             rawNowcast
         }
         val adjustedData = if (adjustedNowcast !== rawNowcast) effectiveData.copy(nowcast = adjustedNowcast) else effectiveData
 
-        // Rain Start Alert
+        // Rain Start Alert (supports onset == 0 "starting right now")
         if (adjustedNowcast != null && adjustedNowcast.isPrecipitationImminent) {
             val onset = adjustedNowcast.nextPrecipitationOnsetMinutes
-            if (onset != null && onset in 1..60 && prefs.canTriggerRainAlert(nowEpochMs)) {
+            if (onset != null && onset in 0..60 &&
+                prefs.canTriggerNonEmergencyEventAlert(nowEpochMs, exemptFromBriefingBuffer = true) &&
+                prefs.canTriggerRainAlert(nowEpochMs)
+            ) {
                 val sent = WeatherNotificationHelper.showRainNowcastNotification(appContext, adjustedData)
                 if (sent) {
                     prefs.lastRainAlertEpochMs = nowEpochMs
                     prefs.lastAnyEventAlertEpochMs = nowEpochMs
-                    return
+                    return@synchronized
                 }
             }
         }
 
         // Rain Cessation Alert
-        if (isRainCessationAlert(adjustedNowcast) && prefs.canTriggerRainCessationAlert(nowEpochMs)) {
+        if (isRainCessationAlert(adjustedNowcast) &&
+            prefs.canTriggerNonEmergencyEventAlert(
+                nowEpochMs,
+                exemptFromBriefingBuffer = true,
+                exemptFromRecentRainStartCooldown = true
+            ) &&
+            prefs.canTriggerRainCessationAlert(nowEpochMs)
+        ) {
             val sent = WeatherNotificationHelper.showRainCessationNotification(appContext, adjustedData)
             if (sent) {
                 prefs.lastRainCessationAlertEpochMs = nowEpochMs
                 prefs.lastAnyEventAlertEpochMs = nowEpochMs
-                return
+                return@synchronized
             }
         }
 
         // =========================================================================
         // TIER 4: Environmental & Outlook Alerts (Air Quality, UV Index, Temp Drop)
         // =========================================================================
-        // 1. Poor Air Quality Alert (live telemetry only; cleared when offline)
-        if (!isAgedOffline && isPoorAqiAlert(effectiveData.telemetry) && prefs.canTriggerAqiAlert(nowEpochMs)) {
-            val sent = WeatherNotificationHelper.showPoorAqiNotification(appContext, effectiveData)
-            if (sent) {
-                prefs.lastAqiAlertEpochMs = nowEpochMs
-                prefs.lastAnyEventAlertEpochMs = nowEpochMs
-                return
+        if (canFireGeneralNonEmergency) {
+            // 1. Poor Air Quality Alert (live telemetry only; cleared when offline)
+            if (!isAgedOffline && isPoorAqiAlert(effectiveData.telemetry) && prefs.canTriggerAqiAlert(nowEpochMs)) {
+                val sent = WeatherNotificationHelper.showPoorAqiNotification(appContext, effectiveData)
+                if (sent) {
+                    prefs.lastAqiAlertEpochMs = nowEpochMs
+                    prefs.lastAnyEventAlertEpochMs = nowEpochMs
+                    return@synchronized
+                }
             }
-        }
 
-        // 2. Extreme UV Alert (midday reminder or high live UV index)
-        val isMiddayOrHighUv = localHour in 10..14 || (effectiveData.telemetry.uvIndex >= 8)
-        if (isMiddayOrHighUv && isExtremeUvAlert(today, effectiveData.telemetry) && prefs.canTriggerUvAlert(nowEpochMs)) {
-            val sent = WeatherNotificationHelper.showExtremeUvNotification(appContext, effectiveData, todayLocalDate)
-            if (sent) {
-                prefs.lastUvAlertEpochMs = nowEpochMs
-                prefs.lastAnyEventAlertEpochMs = nowEpochMs
-                return
+            // 2. Extreme UV Alert (midday reminder or high live UV index)
+            val isMiddayOrHighUv = localHour in 10..14 || (effectiveData.telemetry.uvIndex >= 8)
+            if (isMiddayOrHighUv && isExtremeUvAlert(today, effectiveData.telemetry) && prefs.canTriggerUvAlert(nowEpochMs)) {
+                val sent = WeatherNotificationHelper.showExtremeUvNotification(appContext, effectiveData, todayLocalDate)
+                if (sent) {
+                    prefs.lastUvAlertEpochMs = nowEpochMs
+                    prefs.lastAnyEventAlertEpochMs = nowEpochMs
+                    return@synchronized
+                }
             }
-        }
 
-        // 3. Sharp Temperature Drop / Frontal Shift
-        if (tomorrow != null && isSharpTempDropAlert(today, tomorrow) && prefs.canTriggerTempDropAlert(nowEpochMs)) {
-            val sent = WeatherNotificationHelper.showTempDropNotification(appContext, effectiveData, todayLocalDate)
-            if (sent) {
-                prefs.lastTempDropAlertEpochMs = nowEpochMs
-                prefs.lastAnyEventAlertEpochMs = nowEpochMs
-                return
+            // 3. Sharp Temperature Drop / Frontal Shift
+            if (tomorrow != null && isSharpTempDropAlert(today, tomorrow) && prefs.canTriggerTempDropAlert(nowEpochMs)) {
+                val sent = WeatherNotificationHelper.showTempDropNotification(appContext, effectiveData, todayLocalDate)
+                if (sent) {
+                    prefs.lastTempDropAlertEpochMs = nowEpochMs
+                    prefs.lastAnyEventAlertEpochMs = nowEpochMs
+                    return@synchronized
+                }
             }
         }
     }
@@ -702,10 +749,12 @@ object WeatherNotificationScheduler {
     fun triggerTestNotification(
         context: Context,
         type: TestNotificationType = TestNotificationType.EVENING,
+        scope: CoroutineScope? = null,
         onResult: ((Boolean) -> Unit)? = null
     ) {
         val appContext = context.applicationContext
-        CoroutineScope(Dispatchers.IO).launch {
+        val targetScope = scope ?: CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        targetScope.launch(Dispatchers.IO) {
             val data = getEffectiveDashboardData(appContext)
 
             val success = when (type) {

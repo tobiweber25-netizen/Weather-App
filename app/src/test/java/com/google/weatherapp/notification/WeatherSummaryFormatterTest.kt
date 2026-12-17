@@ -270,15 +270,15 @@ class WeatherSummaryFormatterTest {
     }
 
     @Test
-    fun testHeatWarningSummary_TropicalNightOnly() {
-        val today = createDailyItem("Today", minTemp = 21, maxTemp = 28, condition = "Humid")
+    fun testHeatWarningSummary_TropicalNightEnrichesExtremeHeatCopy() {
+        val today = createDailyItem("Today", minTemp = 21, maxTemp = 36, condition = "Humid")
         val summary = WeatherSummaryFormatter.generateHeatWarningSummary(
             today = today,
             locationName = "Singapore"
         )
-        assertEquals("Tropical Night • Singapore", summary.title)
-        assertTrue(summary.conciseText.contains("Tropical night ahead"))
-        org.junit.Assert.assertFalse(summary.isExtremeHeat)
+        assertEquals("Extreme Heat • Singapore", summary.title)
+        assertTrue(summary.conciseText.contains("low staying at 21°C"))
+        assertTrue(summary.isExtremeHeat)
         assertTrue(summary.isTropicalNight)
     }
 
@@ -456,6 +456,57 @@ class WeatherSummaryFormatterTest {
         val tomorrowMild = createDailyItem("Tomorrow", 14, 25, "Sunny")
         val mildSummary = WeatherSummaryFormatter.generateTomorrowSummary(today, tomorrowMild, "Denver")
         org.junit.Assert.assertFalse(mildSummary.expandedDetails.contains("Sharp cold front"))
+    }
+
+    @Test
+    fun testPhase3SummaryUpgrades_StrongestStormWindowFeelsLikeOvernightLowEuAqiAndOnsetZero() {
+        // 1. Morning selects afternoon thunderstorm over brief light morning shower + includes >=3° feels-like delta
+        val todayHotStorm = createDailyItem("Today", minTemp = 18, maxTemp = 31, condition = "Thunderstorms")
+            .copy(feelsLikeMaxTemp = 36)
+        val hours = listOf(
+            createHourlyItem("08:00", 20, 50, 0.5),
+            createHourlyItem("11:00", 25, 10, 0.0),
+            createHourlyItem("15:00", 30, 85, 6.0).copy(thunderstormProbability = 75, conditionText = "Thunderstorms"),
+            createHourlyItem("16:00", 28, 80, 4.5).copy(thunderstormProbability = 65, conditionText = "Thunderstorms")
+        )
+        val morning = WeatherSummaryFormatter.generateMorningSummary(todayHotStorm, hours, "Madrid")
+        assertTrue("Morning concise text should include feels like 36°, got ${morning.conciseText}", morning.conciseText.contains("(feels like 36°)"))
+        assertTrue("Morning should prioritize 15:00-16:00 storm over 08:00 light rain, got ${morning.conciseText}", morning.conciseText.contains("15:00"))
+
+        // 2. Evening tomorrow rain timing + overnight frost/low swing
+        val todayWarm = createDailyItem("Today", minTemp = 10, maxTemp = 20, condition = "Clear")
+        val tomorrowFrostRain = createDailyItem("Tomorrow", minTemp = 0, maxTemp = 12, condition = "Rain", rainProbability = 70)
+            .copy(
+                hourlyForecast = listOf(
+                    createHourlyItem("13:00", 11, 70, 2.0),
+                    createHourlyItem("14:00", 10, 75, 2.5)
+                )
+            )
+        val evening = WeatherSummaryFormatter.generateTomorrowSummary(todayWarm, tomorrowFrostRain, "Munich")
+        assertTrue("Expected afternoon timing in evening details, got ${evening.expandedDetails}", evening.expandedDetails.contains("afternoon"))
+        assertTrue("Expected overnight frost warning, got ${evening.expandedDetails}", evening.expandedDetails.contains("Overnight frost risk"))
+
+        // 3. EU AQI threshold (>= 60 unhealthy) vs US AQI
+        val euTelemetry = com.google.weatherapp.data.model.BentoTelemetry(
+            windSpeedKmH = 8, windDirection = "N", windGustKmH = 12, precipitationMm = 0.0,
+            uvIndex = 3, uvCategory = "Low", humidityPercent = 50, dewPointDegrees = 8, pressureHpa = 1015,
+            sunriseTime = "07:00", sunsetTime = "17:00",
+            aqiValue = 75, aqiCategory = "Poor", aqiScaleLabel = "EU AQI", pm25 = 42.0
+        )
+        val euSummary = WeatherSummaryFormatter.generateAqiAlertSummary(euTelemetry, "Paris")
+        assertTrue("EU AQI 75 must be flagged unhealthy", euSummary.isUnhealthy)
+        assertTrue(euSummary.expandedDetails.contains("EU AQI: 75"))
+
+        // 4. Rain nowcast onset == 0 lead sentence matches right now wording
+        val onsetZeroNowcast = PrecipitationNowcast(
+            summaryText = "Rain starting now",
+            isPrecipitationImminent = true,
+            nextPrecipitationOnsetMinutes = 0,
+            maxRateMmH = 3.0,
+            isHighRes15Min = true
+        )
+        val nowcastSummary = WeatherSummaryFormatter.generateRainNowcastSummary(onsetZeroNowcast, "London")
+        assertTrue("Lead sentence must say starting right now, got ${nowcastSummary.expandedDetails}", nowcastSummary.expandedDetails.contains("starting right now"))
     }
 }
 

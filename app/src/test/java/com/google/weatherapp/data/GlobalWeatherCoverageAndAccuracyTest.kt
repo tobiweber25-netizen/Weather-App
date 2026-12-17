@@ -402,5 +402,51 @@ class GlobalWeatherCoverageAndAccuracyTest {
         )
         val merged = WeatherMapper.mergeOfficialAlerts(dupGoogleNws, nwsAlerts)
         assertEquals(1, merged.size)
+
+        // 5. ECCC non-convective Wind Warning maps to HIGH (respects quiet hours) + instruction_en + clean truncation
+        val longWindDesc = "Strong winds gusting up to 90 km/h expected along exposed coastal communities. " +
+            "Loose objects may be tossed and scattered power outages remain possible throughout the afternoon and evening hours. ".repeat(6)
+        val ecccWindAndFreezeJson = """
+            {
+              "features": [
+                {
+                  "properties": {
+                    "alert_type": "warning",
+                    "alert_name_en": "Wind warning",
+                    "area_name_en": "Metro Vancouver",
+                    "alert_text_en": "$longWindDesc",
+                    "instruction_en": "Secure loose outdoor objects.",
+                    "expiry_datetime": "2026-11-24T12:00:00Z"
+                  }
+                }
+              ]
+            }
+        """.trimIndent()
+        val windAlerts = GlobalOfficialAlertClient.parseEcccGeoJson(ecccWindAndFreezeJson, 49.2827, -123.1207, ZoneId.of("America/Vancouver"), now)
+        assertEquals(1, windAlerts.size)
+        assertEquals(SeverityRiskLevel.HIGH, windAlerts.first().severity)
+        assertEquals("Secure loose outdoor objects.", windAlerts.first().instruction)
+        assertTrue(windAlerts.first().description.length <= 601)
+
+        // 6. Cross-provider SAWS + Google synonym merge AND distinct >6h time-window preservation
+        val sawsRain = OfficialWeatherAlert(
+            title = "Level 2 Warning: Disruptive Rain",
+            severity = SeverityRiskLevel.MODERATE,
+            source = "SAWS Official",
+            description = "Localized flooding possible.",
+            instruction = "Avoid low water bridges.",
+            expiresEpochMs = now.plusSeconds(6 * 3600L).toEpochMilli()
+        )
+        val googleRain = OfficialWeatherAlert(
+            title = "Yellow Level 2 Warning for Disruptive Rain",
+            severity = SeverityRiskLevel.HIGH,
+            source = "Google Public Alerts",
+            expiresEpochMs = now.plusSeconds(7 * 3600L).toEpochMilli()
+        )
+        val distinctLateRain = sawsRain.copy(
+            expiresEpochMs = now.plusSeconds(20 * 3600L).toEpochMilli()
+        )
+        val mergedCrossProvider = WeatherMapper.mergeOfficialAlerts(listOf(sawsRain, distinctLateRain), listOf(googleRain))
+        assertEquals("Same-window synonym merges while >6h separate window stays distinct", 2, mergedCrossProvider.size)
     }
 }

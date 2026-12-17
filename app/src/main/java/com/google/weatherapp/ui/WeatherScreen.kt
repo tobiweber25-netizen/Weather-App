@@ -52,6 +52,7 @@ import com.google.weatherapp.data.model.DailyItem
 import com.google.weatherapp.data.model.HeroWeather
 import com.google.weatherapp.data.model.HourlyItem
 import com.google.weatherapp.data.model.SavedLocation
+import com.google.weatherapp.data.model.SeverityRiskLevel
 import com.google.weatherapp.data.model.SkyThemeType
 import com.google.weatherapp.data.model.WeatherEffectType
 import com.google.weatherapp.theme.*
@@ -70,7 +71,9 @@ enum class DashboardSection {
 @Composable
 fun WeatherScreen(
     viewModel: WeatherViewModel,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    pendingDeepLink: com.google.weatherapp.NotificationDeepLink? = null,
+    onConsumeDeepLink: () -> Unit = {}
 ) {
     val pageStates by viewModel.pageStates.collectAsStateWithLifecycle()
     val refreshingPages by viewModel.refreshingPages.collectAsStateWithLifecycle()
@@ -104,6 +107,7 @@ fun WeatherScreen(
     var showLocationPicker by remember { mutableStateOf(false) }
     var showNotificationSheet by remember { mutableStateOf(false) }
     var showMenu by remember { mutableStateOf(false) }
+    var alertExpandSignal by remember { mutableIntStateOf(0) }
     var activeWeatherMapLaunch by remember { mutableStateOf<WeatherMapLaunchConfig?>(null) }
 
     val latestPages by rememberUpdatedState(pages)
@@ -349,6 +353,23 @@ fun WeatherScreen(
                 Toast.LENGTH_SHORT
             ).show()
         }
+    }
+
+    LaunchedEffect(pendingDeepLink?.seq) {
+        val deepLink = pendingDeepLink ?: return@LaunchedEffect
+        viewModel.selectPageIndex(0)
+        when (deepLink.action) {
+            com.google.weatherapp.notification.WeatherNotificationHelper.DEEP_LINK_OPEN_MAP -> {
+                val targetLayer = WeatherMapLayer.entries.firstOrNull { it.name == deepLink.mapLayerName }
+                    ?: WeatherMapLayer.STORMS
+                openWeatherMap(targetLayer)
+            }
+            com.google.weatherapp.notification.WeatherNotificationHelper.DEEP_LINK_OPEN_ALERT_DETAILS -> {
+                alertExpandSignal++
+            }
+            com.google.weatherapp.notification.WeatherNotificationHelper.DEEP_LINK_OPEN_FORECAST -> Unit
+        }
+        onConsumeDeepLink()
     }
 
     CompositionLocalProvider(LocalSkyIsBright provides isBrightSky) {
@@ -828,7 +849,17 @@ fun WeatherScreen(
                                         ),
                                         verticalArrangement = Arrangement.spacedBy(SpacingTokens.Base)
                                     ) {
-                                        items(widgetOrder, key = { it.name }) { widget ->
+                                        val showAlertSection = data.alert.isVisible && (
+                                            data.alert.riskLevel != SeverityRiskLevel.LOW ||
+                                                data.alert.officialAlerts.isNotEmpty() ||
+                                                data.alert.liveSatellite?.hasActiveStormOrLightning == true
+                                            )
+                                        val visibleWidgets = if (showAlertSection) {
+                                            widgetOrder
+                                        } else {
+                                            widgetOrder.filter { it != DashboardSection.ALERT }
+                                        }
+                                        items(visibleWidgets, key = { it.name }) { widget ->
                                             ReorderableItem(reorderableState, key = widget.name) { isDragging ->
                                                 val dragScale by animateFloatAsState(
                                                     targetValue = if (isDragging) 1.02f else 1f,
@@ -875,7 +906,8 @@ fun WeatherScreen(
                                                     DashboardSection.ALERT -> SevereWeatherAlertPill(
                                                         alert = data.alert,
                                                         onOpenStormMap = { openWeatherMap(WeatherMapLayer.STORMS) },
-                                                        modifier = widgetModifier
+                                                        modifier = widgetModifier,
+                                                        expandSignal = alertExpandSignal
                                                     )
                                                     DashboardSection.HOURLY -> HourlyForecastStrip(
                                                         hourlyItems = data.hourlyList,
@@ -991,8 +1023,10 @@ fun WeatherScreen(
 
                     if (showNotificationSheet) {
                         val successData = (visibleUiState as? WeatherUiState.Success)?.data
+                        val gpsData = (pageStates[WeatherViewModel.PAGE_KEY_GPS] as? WeatherUiState.Success)?.data
                         EveningForecastSheet(
                             weatherData = successData,
+                            deviceWeatherData = gpsData,
                             onDismiss = { showNotificationSheet = false }
                         )
                     }

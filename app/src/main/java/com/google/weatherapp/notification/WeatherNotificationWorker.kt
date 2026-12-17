@@ -47,7 +47,15 @@ class WeatherNotificationWorker(
                     eveningHour = prefs.eveningHour,
                     eveningMinute = prefs.eveningMinute
                 )
-            if (WeatherNotificationScheduler.isQuietHours(nowMs, zoneId) &&
+            if (WeatherNotificationScheduler.isQuietHours(
+                    nowEpochMs = nowMs,
+                    zoneId = zoneId,
+                    startHour = prefs.quietHoursStartHour,
+                    startMinute = prefs.quietHoursStartMinute,
+                    endHour = prefs.quietHoursEndHour,
+                    endMinute = prefs.quietHoursEndMinute,
+                    enabled = prefs.isQuietHoursEnabled
+                ) &&
                 !needsMorningCatchup &&
                 !needsEveningCatchup &&
                 WeatherLocalDataSource(applicationContext).getDeviceWeather(maxAgeMs = OVERNIGHT_QUIET_CACHE_MAX_AGE_MS, now = nowMs) != null
@@ -59,7 +67,12 @@ class WeatherNotificationWorker(
 
         // Notifications always follow where the device is; when offline, project the saved
         // 10-day forecast forward to today so briefings & forecast alerts keep working on trips.
-        val deviceData = WeatherNotificationScheduler.fetchDeviceWeather(applicationContext)
+        val cacheAgeLimitMs = if (type == TYPE_MORNING || type == TYPE_EVENING) {
+            15 * 60 * 1000L
+        } else {
+            30 * 60 * 1000L
+        }
+        val deviceData = WeatherNotificationScheduler.fetchDeviceWeather(applicationContext, maxCacheAgeMs = cacheAgeLimitMs)
         val isOnline = NetworkStatusHelper.isOnline(applicationContext)
         val freshTodayData = deviceData?.takeIf { WeatherNotificationScheduler.isForToday(it) }
         val briefingData = freshTodayData

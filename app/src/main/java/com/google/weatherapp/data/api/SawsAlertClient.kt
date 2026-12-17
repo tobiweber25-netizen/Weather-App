@@ -65,13 +65,22 @@ class SawsAlertClient(
     }
 
     private suspend fun fetchTextCachedRss(nowMs: Long): String? {
-        val existing = cachedRssXml
-        if (existing != null && (nowMs - cachedRssAtMs) in 0..CACHE_TTL_MS) {
-            return existing
+        val staleFallback = synchronized(rssCacheLock) {
+            val existing = cachedRssXml
+            if (existing != null && (nowMs - cachedRssAtMs) in 0..CACHE_TTL_MS) {
+                return existing
+            }
+            if (existing != null && (nowMs - cachedRssAtMs) in 0..(CACHE_TTL_MS * 4)) {
+                existing
+            } else {
+                null
+            }
         }
-        val fetched = fetchUrl(SAWS_RSS_URL) ?: return existing
-        cachedRssXml = fetched
-        cachedRssAtMs = nowMs
+        val fetched = fetchUrl(SAWS_RSS_URL) ?: return staleFallback
+        synchronized(rssCacheLock) {
+            cachedRssXml = fetched
+            cachedRssAtMs = nowMs
+        }
         return fetched
     }
 
@@ -84,7 +93,6 @@ class SawsAlertClient(
         }
         val fetched = fetchUrl(url) ?: return null
         synchronized(capXmlCache) {
-            if (capXmlCache.size > 32) capXmlCache.clear()
             capXmlCache[url] = CachedCapAlert(nowMs, fetched)
         }
         return fetched
@@ -111,9 +119,14 @@ class SawsAlertClient(
         private const val RECENT_RSS_WINDOW_HOURS = 36L
         private const val MAX_RECENT_CAPS_TO_FETCH = 8
 
-        @Volatile private var cachedRssXml: String? = null
-        @Volatile private var cachedRssAtMs: Long = 0L
-        private val capXmlCache = mutableMapOf<String, CachedCapAlert>()
+        private val rssCacheLock = Any()
+        private var cachedRssXml: String? = null
+        private var cachedRssAtMs: Long = 0L
+        private val capXmlCache = object : LinkedHashMap<String, CachedCapAlert>(36, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedCapAlert>?): Boolean {
+                return size > 32
+            }
+        }
 
         internal fun isWithinSouthAfrica(latitude: Double, longitude: Double): Boolean {
             return latitude in -35.5..-21.5 && longitude in 16.0..33.5
@@ -171,6 +184,11 @@ class SawsAlertClient(
 
                 for (i in 0 until infoNodes.length) {
                     val info = infoNodes.item(i) as? Element ?: continue
+                    val onsetRaw = childText(info, "onset")
+                    val onsetInstant = onsetRaw?.let { parseIsoInstant(it) }
+                    if (onsetInstant != null && onsetInstant.isAfter(now.plusSeconds(48 * 3600L))) {
+                        continue
+                    }
                     val expiresRaw = childText(info, "expires")
                     val expiresInstant = expiresRaw?.let { parseIsoInstant(it) }
                     if (expiresInstant != null && expiresInstant.isBefore(now)) {
@@ -189,6 +207,16 @@ class SawsAlertClient(
                             if (points.size >= 3 && isPointInPolygon(latitude, longitude, points)) {
                                 hit = true
                                 break
+                            }
+                        }
+                        if (!hit) {
+                            val circles = area.getElementsByTagName("circle")
+                            for (c in 0 until circles.length) {
+                                val circleText = circles.item(c)?.textContent ?: continue
+                                if (isPointInCircle(latitude, longitude, circleText)) {
+                                    hit = true
+                                    break
+                                }
                             }
                         }
                         if (hit) {
@@ -255,6 +283,31 @@ class SawsAlertClient(
                 "MINOR" -> SeverityRiskLevel.MODERATE
                 else -> SeverityRiskLevel.LOW
             }
+        }
+
+        internal fun isPointInCircle(
+            lat: Double,
+            lon: Double,
+            circleText: String
+        ): Boolean {
+            val parts = circleText.trim().split(Regex("\\s+"))
+            if (parts.size < 2) return false
+            val coords = parts[0].split(",")
+            if (coords.size != 2) return false
+            val centerLat = coords[0].toDoubleOrNull() ?: return false
+            val centerLon = coords[1].toDoubleOrNull() ?: return false
+            val radiusKm = parts[1].toDoubleOrNull() ?: return false
+            if (radiusKm < 0.0) return false
+            val dLat = Math.toRadians(lat - centerLat)
+            val dLon = Math.toRadians(lon - centerLon)
+            val rLat1 = Math.toRadians(centerLat)
+            val rLat2 = Math.toRadians(lat)
+            val a = kotlin.math.sin(dLat / 2).let { it * it } +
+                kotlin.math.cos(rLat1) * kotlin.math.cos(rLat2) *
+                kotlin.math.sin(dLon / 2).let { it * it }
+            val c = 2.0 * kotlin.math.atan2(kotlin.math.sqrt(a), kotlin.math.sqrt(1.0 - a))
+            val distanceKm = 6371.0 * c
+            return distanceKm <= radiusKm
         }
 
         internal fun parsePolygonPoints(polygonText: String): List<Pair<Double, Double>> {

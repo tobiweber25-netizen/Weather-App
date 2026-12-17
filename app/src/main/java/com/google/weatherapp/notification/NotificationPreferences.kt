@@ -2,6 +2,10 @@ package com.google.weatherapp.notification
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.google.weatherapp.data.model.OfficialWeatherAlert
+import com.google.weatherapp.data.model.SevereAlertInfo
+import com.google.weatherapp.data.model.SeverityRiskLevel
+import java.util.Locale
 
 class NotificationPreferences(private val prefs: SharedPreferences) {
 
@@ -91,6 +95,45 @@ class NotificationPreferences(private val prefs: SharedPreferences) {
         get() = prefs.getInt(KEY_EVENING_MINUTE, DEFAULT_EVENING_MINUTE).coerceIn(0, 59)
         set(value) = prefs.edit().putInt(KEY_EVENING_MINUTE, value.coerceIn(0, 59)).apply()
 
+    // Custom Quiet Hours & 24h Mute
+    var isQuietHoursEnabled: Boolean
+        get() = prefs.getBoolean(KEY_QUIET_HOURS_ENABLED, true)
+        set(value) = prefs.edit().putBoolean(KEY_QUIET_HOURS_ENABLED, value).apply()
+
+    var quietHoursStartHour: Int
+        get() = prefs.getInt(KEY_QUIET_START_HOUR, DEFAULT_QUIET_START_HOUR).coerceIn(0, 23)
+        set(value) = prefs.edit().putInt(KEY_QUIET_START_HOUR, value.coerceIn(0, 23)).apply()
+
+    var quietHoursStartMinute: Int
+        get() = prefs.getInt(KEY_QUIET_START_MINUTE, DEFAULT_QUIET_START_MINUTE).coerceIn(0, 59)
+        set(value) = prefs.edit().putInt(KEY_QUIET_START_MINUTE, value.coerceIn(0, 59)).apply()
+
+    var quietHoursEndHour: Int
+        get() = prefs.getInt(KEY_QUIET_END_HOUR, DEFAULT_QUIET_END_HOUR).coerceIn(0, 23)
+        set(value) = prefs.edit().putInt(KEY_QUIET_END_HOUR, value.coerceIn(0, 23)).apply()
+
+    var quietHoursEndMinute: Int
+        get() = prefs.getInt(KEY_QUIET_END_MINUTE, DEFAULT_QUIET_END_MINUTE).coerceIn(0, 59)
+        set(value) = prefs.edit().putInt(KEY_QUIET_END_MINUTE, value.coerceIn(0, 59)).apply()
+
+    var mutedNonEmergencyUntilEpochMs: Long
+        get() = prefs.getLong(KEY_MUTED_NON_EMERGENCY_UNTIL, 0L)
+        set(value) = prefs.edit().putLong(KEY_MUTED_NON_EMERGENCY_UNTIL, value).apply()
+
+    fun muteNonEmergencyAlertsFor(
+        durationMs: Long = 24 * 60 * 60 * 1000L,
+        now: Long = System.currentTimeMillis()
+    ) {
+        mutedNonEmergencyUntilEpochMs = now + durationMs.coerceAtLeast(0L)
+    }
+
+    fun clearNonEmergencyMute() {
+        mutedNonEmergencyUntilEpochMs = 0L
+    }
+
+    fun isNonEmergencyMuted(now: Long = System.currentTimeMillis()): Boolean =
+        mutedNonEmergencyUntilEpochMs > now
+
     // Timestamps
     var lastRainAlertEpochMs: Long
         get() = prefs.getLong(KEY_LAST_RAIN_ALERT, 0L)
@@ -103,6 +146,10 @@ class NotificationPreferences(private val prefs: SharedPreferences) {
     var lastSevereAlertEpochMs: Long
         get() = prefs.getLong(KEY_LAST_SEVERE_ALERT, 0L)
         set(value) = prefs.edit().putLong(KEY_LAST_SEVERE_ALERT, value).apply()
+
+    var lastSevereAlertMaxSeverityOrdinal: Int
+        get() = prefs.getInt(KEY_LAST_SEVERE_ALERT_MAX_SEVERITY, -1)
+        set(value) = prefs.edit().putInt(KEY_LAST_SEVERE_ALERT_MAX_SEVERITY, value).apply()
 
     var lastHeatAlertEpochMs: Long
         get() = prefs.getLong(KEY_LAST_HEAT_ALERT, 0L)
@@ -195,19 +242,31 @@ class NotificationPreferences(private val prefs: SharedPreferences) {
         return diff >= MORNING_EVENING_COOLDOWN_MS || diff < 0L
     }
 
-    fun canTriggerNonEmergencyEventAlert(now: Long = System.currentTimeMillis()): Boolean {
-        if (!isWeatherNotificationsEnabled) return false
+    fun canTriggerNonEmergencyEventAlert(
+        now: Long = System.currentTimeMillis(),
+        exemptFromBriefingBuffer: Boolean = false,
+        exemptFromRecentRainStartCooldown: Boolean = false
+    ): Boolean {
+        if (!isWeatherNotificationsEnabled || isNonEmergencyMuted(now)) return false
+        val recentRainStartOnly = exemptFromRecentRainStartCooldown &&
+            lastRainAlertEpochMs > 0L &&
+            lastRainAlertEpochMs == lastAnyEventAlertEpochMs
         val sinceAnyAlert = now - lastAnyEventAlertEpochMs
-        if (lastAnyEventAlertEpochMs > 0L && sinceAnyAlert in 0L until GLOBAL_EVENT_ALERT_COOLDOWN_MS) {
+        if (!recentRainStartOnly &&
+            lastAnyEventAlertEpochMs > 0L &&
+            sinceAnyAlert in 0L until GLOBAL_EVENT_ALERT_COOLDOWN_MS
+        ) {
             return false
         }
-        val sinceMorning = now - lastMorningNotificationEpochMs
-        if (lastMorningNotificationEpochMs > 0L && sinceMorning in 0L until BRIEFING_TO_ALERT_BUFFER_MS) {
-            return false
-        }
-        val sinceEvening = now - lastEveningNotificationEpochMs
-        if (lastEveningNotificationEpochMs > 0L && sinceEvening in 0L until BRIEFING_TO_ALERT_BUFFER_MS) {
-            return false
+        if (!exemptFromBriefingBuffer) {
+            val sinceMorning = now - lastMorningNotificationEpochMs
+            if (lastMorningNotificationEpochMs > 0L && sinceMorning in 0L until BRIEFING_TO_ALERT_BUFFER_MS) {
+                return false
+            }
+            val sinceEvening = now - lastEveningNotificationEpochMs
+            if (lastEveningNotificationEpochMs > 0L && sinceEvening in 0L until BRIEFING_TO_ALERT_BUFFER_MS) {
+                return false
+            }
         }
         return true
     }
@@ -216,6 +275,105 @@ class NotificationPreferences(private val prefs: SharedPreferences) {
         if (!isWeatherNotificationsEnabled || !isSevereAlertsEnabled) return false
         val diff = now - lastSevereAlertEpochMs
         return diff >= SEVERE_COOLDOWN_MS || diff < 0L
+    }
+
+    private data class DeliveredSevereRecord(
+        val fingerprint: String,
+        val severityOrdinal: Int,
+        val deliveredAtMs: Long,
+        val expiresAtMs: Long
+    )
+
+    private fun readDeliveredSevereRecords(now: Long): List<DeliveredSevereRecord> {
+        val raw = prefs.getString(KEY_DELIVERED_SEVERE_ALERT_RECORDS, null).orEmpty()
+        if (raw.isBlank()) return emptyList()
+        val maxAgeMs = 36 * 60 * 60 * 1000L
+        val expiryGraceMs = 2 * 60 * 60 * 1000L
+        return raw.lineSequence()
+            .mapNotNull { line ->
+                val parts = line.split('|')
+                if (parts.size < 4) return@mapNotNull null
+                val fp = parts[0].trim()
+                val sev = parts[1].toIntOrNull() ?: return@mapNotNull null
+                val deliveredAt = parts[2].toLongOrNull() ?: return@mapNotNull null
+                val expiresAt = parts[3].toLongOrNull() ?: 0L
+                if (fp.isBlank()) return@mapNotNull null
+                if (now - deliveredAt > maxAgeMs) return@mapNotNull null
+                if (expiresAt > 0L && now - expiresAt > expiryGraceMs) return@mapNotNull null
+                DeliveredSevereRecord(fp, sev, deliveredAt, expiresAt)
+            }
+            .toList()
+            .takeLast(MAX_DELIVERED_SEVERE_RECORDS)
+    }
+
+    private fun writeDeliveredSevereRecords(records: List<DeliveredSevereRecord>) {
+        val serialized = records.takeLast(MAX_DELIVERED_SEVERE_RECORDS).joinToString("\n") { rec ->
+            "${rec.fingerprint}|${rec.severityOrdinal}|${rec.deliveredAtMs}|${rec.expiresAtMs}"
+        }
+        prefs.edit().putString(KEY_DELIVERED_SEVERE_ALERT_RECORDS, serialized).apply()
+    }
+
+    fun buildOfficialAlertFingerprint(alert: OfficialWeatherAlert): String {
+        val rawHeadline = alert.eventType.ifBlank { alert.title }.lowercase(Locale.ROOT)
+        val strippedHeadline = rawHeadline
+            .replace(Regex("\\b(yellow|orange|red|level\\s*\\d+|warning\\s+for|warning|alert|advisory|watch|statement)\\b"), " ")
+        val eventToken = strippedHeadline.replace(Regex("[^\\p{L}\\p{Nd}]"), "")
+            .ifBlank { alert.title.lowercase(Locale.ROOT).replace(Regex("[^\\p{L}\\p{Nd}]"), "") }
+        val expiryToken = alert.expiresEpochMs?.toString()
+            ?: alert.expiresLabel.trim().lowercase(Locale.ROOT).replace(Regex("[^\\p{L}\\p{Nd}]"), "")
+        val areaToken = alert.areaName.trim().lowercase(Locale.ROOT).replace(Regex("[^\\p{L}\\p{Nd}]"), "")
+        return "${eventToken}_${expiryToken}_${areaToken}".replace("|", "_")
+    }
+
+    fun canTriggerSevereAlertFor(alert: SevereAlertInfo, now: Long = System.currentTimeMillis()): Boolean {
+        if (!isWeatherNotificationsEnabled || !isSevereAlertsEnabled) return false
+        if (alert.officialAlerts.isNotEmpty()) {
+            val qualifying = alert.officialAlerts.filter {
+                it.severity == SeverityRiskLevel.HIGH || it.severity == SeverityRiskLevel.SEVERE
+            }.ifEmpty { listOf(alert.officialAlerts.first()) }
+            val records = readDeliveredSevereRecords(now)
+            val recordByFp = records.associateBy { it.fingerprint }
+            return qualifying.any { official ->
+                val fp = buildOfficialAlertFingerprint(official)
+                val existing = recordByFp[fp]
+                existing == null || official.severity.ordinal > existing.severityOrdinal
+            }
+        }
+        if (lastSevereAlertMaxSeverityOrdinal >= 0 &&
+            alert.riskLevel.ordinal > lastSevereAlertMaxSeverityOrdinal &&
+            (now - lastSevereAlertEpochMs) in 0L until SEVERE_COOLDOWN_MS
+        ) {
+            return true
+        }
+        return canTriggerSevereAlert(now)
+    }
+
+    fun recordSevereAlertDelivered(alert: SevereAlertInfo, now: Long = System.currentTimeMillis()) {
+        lastSevereAlertEpochMs = now
+        lastAnyEventAlertEpochMs = now
+        val maxOrdinal = maxOf(
+            alert.riskLevel.ordinal,
+            alert.officialAlerts.maxOfOrNull { it.severity.ordinal } ?: 0
+        )
+        lastSevereAlertMaxSeverityOrdinal = maxOrdinal
+        if (alert.officialAlerts.isNotEmpty()) {
+            val qualifying = alert.officialAlerts.filter {
+                it.severity == SeverityRiskLevel.HIGH || it.severity == SeverityRiskLevel.SEVERE
+            }.ifEmpty { listOf(alert.officialAlerts.first()) }
+            val merged = readDeliveredSevereRecords(now).associateBy { it.fingerprint }.toMutableMap()
+            for (official in qualifying) {
+                val fp = buildOfficialAlertFingerprint(official)
+                val existing = merged[fp]
+                val effectiveOrdinal = maxOf(official.severity.ordinal, existing?.severityOrdinal ?: -1)
+                merged[fp] = DeliveredSevereRecord(
+                    fingerprint = fp,
+                    severityOrdinal = effectiveOrdinal,
+                    deliveredAtMs = now,
+                    expiresAtMs = official.expiresEpochMs ?: 0L
+                )
+            }
+            writeDeliveredSevereRecords(merged.values.sortedBy { it.deliveredAtMs })
+        }
     }
 
     fun canTriggerRainAlert(now: Long = System.currentTimeMillis()): Boolean {
@@ -295,6 +453,16 @@ class NotificationPreferences(private val prefs: SharedPreferences) {
         private const val KEY_EVENING_HOUR = "evening_weather_notification_hour"
         private const val KEY_EVENING_MINUTE = "evening_weather_notification_minute"
 
+        private const val KEY_QUIET_HOURS_ENABLED = "key_quiet_hours_enabled"
+        private const val KEY_QUIET_START_HOUR = "key_quiet_hours_start_hour"
+        private const val KEY_QUIET_START_MINUTE = "key_quiet_hours_start_minute"
+        private const val KEY_QUIET_END_HOUR = "key_quiet_hours_end_hour"
+        private const val KEY_QUIET_END_MINUTE = "key_quiet_hours_end_minute"
+        private const val KEY_MUTED_NON_EMERGENCY_UNTIL = "key_muted_non_emergency_until_epoch_ms"
+        private const val KEY_DELIVERED_SEVERE_ALERT_RECORDS = "key_delivered_severe_alert_records"
+        private const val KEY_LAST_SEVERE_ALERT_MAX_SEVERITY = "key_last_severe_alert_max_severity"
+        private const val MAX_DELIVERED_SEVERE_RECORDS = 32
+
         private const val KEY_LAST_RAIN_ALERT = "key_last_rain_alert_epoch_ms"
         private const val KEY_LAST_RAIN_CESSATION_ALERT = "key_last_rain_cessation_alert_epoch_ms"
         private const val KEY_LAST_SEVERE_ALERT = "key_last_severe_alert_epoch_ms"
@@ -316,6 +484,10 @@ class NotificationPreferences(private val prefs: SharedPreferences) {
         const val DEFAULT_MORNING_MINUTE = 30
         const val DEFAULT_EVENING_HOUR = 20
         const val DEFAULT_EVENING_MINUTE = 0
+        const val DEFAULT_QUIET_START_HOUR = 22
+        const val DEFAULT_QUIET_START_MINUTE = 0
+        const val DEFAULT_QUIET_END_HOUR = 7
+        const val DEFAULT_QUIET_END_MINUTE = 0
 
         const val MORNING_EVENING_COOLDOWN_MS = 4 * 60 * 60 * 1000L // 4 hours cooldown
         const val GLOBAL_EVENT_ALERT_COOLDOWN_MS = 3 * 60 * 60 * 1000L // 3 hours global cooldown between event alerts

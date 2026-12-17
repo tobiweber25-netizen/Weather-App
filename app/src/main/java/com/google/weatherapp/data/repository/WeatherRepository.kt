@@ -287,7 +287,7 @@ class WeatherRepository(
                 }
                 val sawsAlertsDeferred = async {
                     if (!includeSecondaryFeeds) return@async emptyList()
-                    withTimeoutOrNull(3500L) {
+                    withTimeoutOrNull(7000L) {
                         safeCall("SAWS CAP alerts") {
                             sawsAlertClient.fetchAlertsForLocation(
                                 latitude = latitude,
@@ -339,7 +339,7 @@ class WeatherRepository(
                 val preliminaryZone = WeatherMapper.parseZoneIdOrNull(fallbackTimezone)
                 val globalOfficialAlertsDeferred = async {
                     if (!includeSecondaryFeeds) return@async emptyList()
-                    withTimeoutOrNull(3500L) {
+                    withTimeoutOrNull(4500L) {
                         safeCall("Global official alerts") {
                             globalOfficialAlertClient.fetchAlertsForLocation(
                                 latitude = latitude,

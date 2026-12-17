@@ -23,6 +23,7 @@
         <activity
             android:name=".MainActivity"
             android:exported="true"
+            android:launchMode="singleTop"
             android:theme="@style/Theme.WeatherApp">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
@@ -118,6 +119,7 @@
                 <action android:name="com.google.weatherapp.action.MORNING_WEATHER_NOTIFICATION" />
                 <action android:name="com.google.weatherapp.action.EVENING_WEATHER_NOTIFICATION" />
                 <action android:name="com.google.weatherapp.action.EVENING_WEATHER" />
+                <action android:name="com.google.weatherapp.action.MUTE_ALERTS_24H" />
             </intent-filter>
         </receiver>
 

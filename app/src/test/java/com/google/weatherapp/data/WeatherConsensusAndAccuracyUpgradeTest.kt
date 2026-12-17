@@ -526,4 +526,49 @@ class WeatherConsensusAndAccuracyUpgradeTest {
         assertNull(com.google.weatherapp.location.LocationClient.resolveTrustedMslAltitude(34, true, 1500.0, true, 30f))
         assertEquals(1500.0, com.google.weatherapp.location.LocationClient.resolveTrustedMslAltitude(34, true, 1500.0, true, 12f)!!, 0.001)
     }
+
+    @Test
+    fun testSawsCapCircleMatchingAndFutureOnsetFiltering() {
+        val jhbZone = java.time.ZoneId.of("Africa/Johannesburg")
+        val now = java.time.Instant.parse("2026-11-20T00:00:00Z")
+        val circleCapXml = """
+            <alert>
+              <status>Actual</status>
+              <msgType>Alert</msgType>
+              <info>
+                <event>Severe Thunderstorms</event>
+                <headline>Level 6 Warning: Severe Thunderstorms</headline>
+                <severity>Severe</severity>
+                <onset>2026-11-20T01:00:00+02:00</onset>
+                <expires>2026-11-20T06:00:00+02:00</expires>
+                <parameter><valueName>alertType</valueName><value>Warning Level 6</value></parameter>
+                <area>
+                  <areaDesc>Pretoria Circle</areaDesc>
+                  <circle>-25.7479,28.2293 30.0</circle>
+                </area>
+              </info>
+              <info>
+                <event>Distant Heat</event>
+                <headline>Future Heat Warning</headline>
+                <severity>Moderate</severity>
+                <onset>2026-11-24T12:00:00+02:00</onset>
+                <expires>2026-11-25T18:00:00+02:00</expires>
+                <area>
+                  <areaDesc>Pretoria Circle</areaDesc>
+                  <circle>-25.7479,28.2293 50.0</circle>
+                </area>
+              </info>
+            </alert>
+        """.trimIndent()
+
+        // Inside 30 km Pretoria circle, ignores >48h future onset alert
+        val matched = SawsAlertClient.parseCapAlertXml(circleCapXml, -25.75, 28.23, now, jhbZone)
+        assertEquals(1, matched.size)
+        assertEquals("Level 6 Warning: Severe Thunderstorms", matched.first().title)
+        assertEquals(SeverityRiskLevel.SEVERE, matched.first().severity)
+
+        // Cape Town far outside circle
+        val outside = SawsAlertClient.parseCapAlertXml(circleCapXml, -33.9249, 18.4241, now, jhbZone)
+        assertTrue(outside.isEmpty())
+    }
 }
