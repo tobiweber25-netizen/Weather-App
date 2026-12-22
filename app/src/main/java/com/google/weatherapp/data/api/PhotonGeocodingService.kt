@@ -14,7 +14,9 @@ interface PhotonGeocodingService {
     suspend fun searchLocations(
         @Query("q") query: String,
         @Query("limit") limit: Int = 10,
-        @Query("lang") lang: String = "en"
+        @Query("lang") lang: String = "en",
+        @Query("lat") latitude: Double? = null,
+        @Query("lon") longitude: Double? = null
     ): PhotonResponse
 
     @GET("reverse")

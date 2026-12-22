@@ -1,5 +1,7 @@
 package com.google.weatherapp.ui.map
 
+import android.content.ComponentCallbacks2
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.PointF
 import android.util.Log
@@ -18,10 +20,17 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.google.weatherapp.data.api.ApiClient
 import com.google.weatherapp.data.map.*
 import com.google.weatherapp.theme.MapCanvasFallbackBg
+import com.google.weatherapp.theme.MapHudReticleCore
+import com.google.weatherapp.theme.MapHudReticleGlow
 import com.google.weatherapp.theme.MapIsobarStroke
 import com.google.weatherapp.theme.MapIsothermFreezingStroke
 import com.google.weatherapp.theme.MapIsothermStroke
+import com.google.weatherapp.theme.MapPressureHighBadge
+import com.google.weatherapp.theme.MapPressureLowBadge
 import com.google.weatherapp.theme.MapTokens
+import com.google.weatherapp.theme.PureWhite
+import com.google.weatherapp.theme.SunCoreGold
+import com.google.weatherapp.theme.Transparent
 import org.maplibre.android.MapLibre
 import org.maplibre.android.camera.CameraPosition
 import org.maplibre.android.camera.CameraUpdateFactory
@@ -32,10 +41,13 @@ import org.maplibre.android.maps.MapLibreMapOptions
 import org.maplibre.android.maps.MapView
 import org.maplibre.android.maps.Style
 import org.maplibre.android.module.http.HttpRequestUtil
+import org.maplibre.android.style.expressions.Expression
+import org.maplibre.android.style.layers.CircleLayer
 import org.maplibre.android.style.layers.LineLayer
 import org.maplibre.android.style.layers.Property
 import org.maplibre.android.style.layers.PropertyFactory
 import org.maplibre.android.style.layers.RasterLayer
+import org.maplibre.android.style.layers.SymbolLayer
 import org.maplibre.android.style.sources.GeoJsonSource
 import org.maplibre.android.style.sources.ImageSource
 import org.maplibre.android.style.sources.RasterSource
@@ -44,18 +56,14 @@ import org.maplibre.geojson.Feature
 import org.maplibre.geojson.FeatureCollection
 import org.maplibre.geojson.LineString
 import org.maplibre.geojson.Point
-
-data class ProjectedScreenPoint(
-    val xPx: Float,
-    val yPx: Float,
-    val visible: Boolean
-)
+import kotlin.math.abs
 
 data class MapCameraCommand(
     val latitude: Double,
     val longitude: Double,
     val zoom: Double,
-    val token: Long
+    val token: Long,
+    val bearingOnly: Boolean = false
 )
 
 /**
@@ -72,12 +80,14 @@ data class MapCameraCommand(
 fun MapLibreWeatherCanvas(
     initialLatitude: Double,
     initialLongitude: Double,
+    focusedAnchorLat: Double,
+    focusedAnchorLon: Double,
     uiState: WeatherMapUiState,
     cameraCommand: MapCameraCommand?,
     styleReloadToken: Long,
     onViewportIdle: (MapViewportBounds) -> Unit,
     onMapTapped: (latitude: Double, longitude: Double) -> Unit,
-    onProjectionChanged: ((LatLng) -> ProjectedScreenPoint?) -> Unit,
+    onCameraBearingChanged: (Double) -> Unit,
     onBasemapReadyChanged: (Boolean) -> Unit,
     onBasemapErrorChanged: (String?) -> Unit,
     modifier: Modifier = Modifier
@@ -100,18 +110,9 @@ fun MapLibreWeatherCanvas(
 
     val latestOnViewportIdle by rememberUpdatedState(onViewportIdle)
     val latestOnMapTapped by rememberUpdatedState(onMapTapped)
-    val latestOnProjectionChanged by rememberUpdatedState(onProjectionChanged)
+    val latestOnCameraBearingChanged by rememberUpdatedState(onCameraBearingChanged)
     val latestOnBasemapReadyChanged by rememberUpdatedState(onBasemapReadyChanged)
     val latestOnBasemapErrorChanged by rememberUpdatedState(onBasemapErrorChanged)
-
-    fun publishProjection(map: MapLibreMap, mv: MapView) {
-        if (mv.width <= 0 || mv.height <= 0) return
-        latestOnProjectionChanged { latLng ->
-            val pt = map.projection.toScreenLocation(latLng)
-            val vis = pt.x >= -80f && pt.x <= mv.width + 80f && pt.y >= -80f && pt.y <= mv.height + 80f
-            ProjectedScreenPoint(pt.x, pt.y, vis)
-        }
-    }
 
     fun calibrateWindView(map: MapLibreMap, windView: WindParticleOverlayView) {
         if (windView.width <= 0 || windView.height <= 0) return
@@ -184,6 +185,23 @@ fun MapLibreWeatherCanvas(
         }
         mapView.addOnDidFailLoadingMapListener(failListener)
 
+        val appContext = context.applicationContext
+        val memoryCallbacks = object : ComponentCallbacks2 {
+            override fun onConfigurationChanged(newConfig: Configuration) = Unit
+
+            override fun onLowMemory() {
+                if (!isDestroyed) mapView.onLowMemory()
+            }
+
+            @Suppress("DEPRECATION")
+            override fun onTrimMemory(level: Int) {
+                if (!isDestroyed && level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+                    mapView.onLowMemory()
+                }
+            }
+        }
+        appContext.registerComponentCallbacks(memoryCallbacks)
+
         val observer = LifecycleEventObserver { _, event ->
             if (isDestroyed) return@LifecycleEventObserver
             when (event) {
@@ -200,16 +218,24 @@ fun MapLibreWeatherCanvas(
                         mapView.onResume()
                         isResumed = true
                     }
+                    windOverlayView.setLifecycleActive(true)
                 }
-                Lifecycle.Event.ON_PAUSE -> if (isResumed) {
-                    mapView.onPause()
-                    isResumed = false
+                Lifecycle.Event.ON_PAUSE -> {
+                    windOverlayView.setLifecycleActive(false)
+                    if (isResumed) {
+                        mapView.onPause()
+                        isResumed = false
+                    }
                 }
-                Lifecycle.Event.ON_STOP -> if (isStarted) {
-                    mapView.onStop()
-                    isStarted = false
+                Lifecycle.Event.ON_STOP -> {
+                    windOverlayView.setLifecycleActive(false)
+                    if (isStarted) {
+                        mapView.onStop()
+                        isStarted = false
+                    }
                 }
                 Lifecycle.Event.ON_DESTROY -> {
+                    windOverlayView.setLifecycleActive(false)
                     if (isResumed) {
                         mapView.onPause()
                         isResumed = false
@@ -227,6 +253,7 @@ fun MapLibreWeatherCanvas(
         lifecycleOwner.lifecycle.addObserver(observer)
 
         // Wire MapLibre callbacks once MapView is alive and lifecycle-bound
+        var lastReportedBearing = Double.NaN
         mapView.getMapAsync { map ->
             mapLibreMap = map
             map.setMinZoomPreference(2.0)
@@ -239,11 +266,19 @@ fun MapLibreWeatherCanvas(
             }
 
             map.addOnCameraMoveListener {
-                publishProjection(map, mapView)
+                val bearing = map.cameraPosition.bearing
+                if (lastReportedBearing.isNaN() || abs(bearing - lastReportedBearing) >= 1.5) {
+                    lastReportedBearing = bearing
+                    latestOnCameraBearingChanged(bearing)
+                }
             }
 
             map.addOnCameraIdleListener {
-                publishProjection(map, mapView)
+                val bearing = map.cameraPosition.bearing
+                if (lastReportedBearing.isNaN() || abs(bearing - lastReportedBearing) >= 0.05) {
+                    lastReportedBearing = bearing
+                    latestOnCameraBearingChanged(bearing)
+                }
                 calibrateWindView(map, windOverlayView)
                 windOverlayView.setCameraMoving(false)
                 emitCurrentBounds(map)
@@ -256,6 +291,8 @@ fun MapLibreWeatherCanvas(
         }
 
         onDispose {
+            windOverlayView.setLifecycleActive(false)
+            appContext.unregisterComponentCallbacks(memoryCallbacks)
             mapView.removeOnDidFailLoadingMapListener(failListener)
             lifecycleOwner.lifecycle.removeObserver(observer)
             if (!isDestroyed) {
@@ -289,23 +326,27 @@ fun MapLibreWeatherCanvas(
             loadedStyle = style
             latestOnBasemapReadyChanged(true)
             latestOnBasemapErrorChanged(null)
-            publishProjection(map, mapView)
+            latestOnCameraBearingChanged(map.cameraPosition.bearing)
             calibrateWindView(map, windOverlayView)
             emitCurrentBounds(map)
         }
     }
 
-    // Smooth programmatic camera jumps (re-center or saved-city quick jump)
+    // Smooth programmatic camera jumps (re-center, saved-city quick jump, or compass reset)
     LaunchedEffect(cameraCommand?.token, mapLibreMap) {
         val cmd = cameraCommand ?: return@LaunchedEffect
         val map = mapLibreMap ?: return@LaunchedEffect
-        val target = CameraPosition.Builder()
-            .target(LatLng(cmd.latitude, cmd.longitude))
-            .zoom(cmd.zoom)
+        val builder = CameraPosition.Builder()
             .bearing(0.0)
             .tilt(0.0)
-            .build()
-        map.animateCamera(CameraUpdateFactory.newCameraPosition(target), 600)
+        if (!cmd.bearingOnly) {
+            builder.target(LatLng(cmd.latitude, cmd.longitude)).zoom(cmd.zoom)
+        } else {
+            val currentCam = map.cameraPosition
+            builder.target(currentCam.target ?: LatLng(cmd.latitude, cmd.longitude))
+                .zoom(currentCam.zoom)
+        }
+        map.animateCamera(CameraUpdateFactory.newCameraPosition(builder.build()), if (cmd.bearingOnly) 320 else 600)
     }
 
     // Sync smooth Open-Meteo color-field ImageSource whenever bitmap or layer opacity updates
@@ -345,7 +386,7 @@ fun MapLibreWeatherCanvas(
         )
     }
 
-    // Sync real 4°C temperature isotherms (with distinct 0°C freezing line) via native MapLibre GeoJSON LineLayers
+    // Sync real 4°C temperature isotherms (with distinct 0°C freezing line) + labels via native MapLibre layers
     LaunchedEffect(loadedStyle, uiState.isotherms, uiState.selectedLayer, uiState.showIsotherms) {
         val style = loadedStyle ?: return@LaunchedEffect
         syncIsothermLayer(
@@ -355,6 +396,43 @@ fun MapLibreWeatherCanvas(
             } else {
                 emptyList()
             }
+        )
+    }
+
+    // Sync native GPU MapLibre overlays (focus city dot, temperature badges, H/L pressure centers, target reticle)
+    val showTempSpots = uiState.selectedLayer == WeatherMapLayer.TEMPERATURE && uiState.showTemperatureBadges
+    LaunchedEffect(loadedStyle, focusedAnchorLat, focusedAnchorLon, showTempSpots) {
+        val style = loadedStyle ?: return@LaunchedEffect
+        syncFocusCityLayer(
+            style = style,
+            lat = focusedAnchorLat,
+            lon = focusedAnchorLon,
+            visible = !showTempSpots
+        )
+    }
+
+    LaunchedEffect(loadedStyle, uiState.temperatureSpots, showTempSpots) {
+        val style = loadedStyle ?: return@LaunchedEffect
+        syncTemperatureSpotsLayer(
+            style = style,
+            spots = if (showTempSpots) uiState.temperatureSpots else emptyList()
+        )
+    }
+
+    LaunchedEffect(loadedStyle, uiState.pressureCenters, uiState.selectedLayer) {
+        val style = loadedStyle ?: return@LaunchedEffect
+        syncPressureCentersLayer(
+            style = style,
+            centers = if (uiState.selectedLayer == WeatherMapLayer.PRESSURE) uiState.pressureCenters else emptyList()
+        )
+    }
+
+    LaunchedEffect(loadedStyle, uiState.tappedLat, uiState.tappedLon) {
+        val style = loadedStyle ?: return@LaunchedEffect
+        syncTappedReticleLayer(
+            style = style,
+            lat = uiState.tappedLat,
+            lon = uiState.tappedLon
         )
     }
 
@@ -396,7 +474,6 @@ fun MapLibreWeatherCanvas(
                             (bottom - top) != (oldBottom - oldTop)
                         val map = mapLibreMap
                         if (map != null && (resized || !windOverlayView.isCalibrated)) {
-                            publishProjection(map, mapView)
                             calibrateWindView(map, windOverlayView)
                             if (resized) {
                                 emitCurrentBounds(map)
@@ -432,10 +509,27 @@ private const val SMOOTH_FIELD_SOURCE_ID = "almanac-smooth-field-source"
 private const val SMOOTH_FIELD_LAYER_ID = "almanac-smooth-field-layer"
 private const val ISOBAR_SOURCE_ID = "almanac-isobar-source"
 private const val ISOBAR_LAYER_ID = "almanac-isobar-layer"
+private const val ISOBAR_LABEL_LAYER_ID = "almanac-isobar-label-layer"
 private const val ISOTHERM_SOURCE_ID = "almanac-isotherm-source"
 private const val ISOTHERM_LAYER_ID = "almanac-isotherm-layer"
+private const val ISOTHERM_LABEL_LAYER_ID = "almanac-isotherm-label-layer"
 private const val ISOTHERM_FREEZING_SOURCE_ID = "almanac-isotherm-freezing-source"
 private const val ISOTHERM_FREEZING_LAYER_ID = "almanac-isotherm-freezing-layer"
+private const val ISOTHERM_FREEZING_LABEL_LAYER_ID = "almanac-isotherm-freezing-label-layer"
+private const val FOCUS_CITY_SOURCE_ID = "almanac-focus-city-source"
+private const val FOCUS_CITY_LAYER_ID = "almanac-focus-city-layer"
+private const val TEMP_SPOTS_PRIORITY_SOURCE_ID = "almanac-temp-spots-priority-source"
+private const val TEMP_SPOTS_PRIORITY_LAYER_ID = "almanac-temp-spots-priority-layer"
+private const val TEMP_SPOTS_REGIONAL_SOURCE_ID = "almanac-temp-spots-regional-source"
+private const val TEMP_SPOTS_REGIONAL_LAYER_ID = "almanac-temp-spots-regional-layer"
+private const val PRESSURE_HIGH_SOURCE_ID = "almanac-pressure-high-source"
+private const val PRESSURE_HIGH_LAYER_ID = "almanac-pressure-high-layer"
+private const val PRESSURE_LOW_SOURCE_ID = "almanac-pressure-low-source"
+private const val PRESSURE_LOW_LAYER_ID = "almanac-pressure-low-layer"
+private const val TAPPED_RETICLE_SOURCE_ID = "almanac-tapped-reticle-source"
+private const val TAPPED_RETICLE_GLOW_LAYER_ID = "almanac-tapped-reticle-glow"
+private const val TAPPED_RETICLE_RING_LAYER_ID = "almanac-tapped-reticle-ring"
+private const val TAPPED_RETICLE_CORE_LAYER_ID = "almanac-tapped-reticle-core"
 
 private fun resolveAnchorLayerId(style: Style): String? {
     val preferred = WeatherTileSourceResolver.FIORD_LABEL_ANCHOR_LAYER_ID
@@ -568,6 +662,7 @@ private fun syncIsobarLayer(
         val coords = contour.points.map { Point.fromLngLat(it.longitude, it.latitude) }
         Feature.fromGeometry(LineString.fromLngLats(coords)).apply {
             addNumberProperty("hpa", contour.pressureHpa)
+            addStringProperty("label", "${contour.pressureHpa} hPa")
         }
     }
     val collection = FeatureCollection.fromFeatures(features)
@@ -577,11 +672,10 @@ private fun syncIsobarLayer(
     } else {
         style.addSource(GeoJsonSource(ISOBAR_SOURCE_ID, collection))
     }
+    val visibility = if (features.isEmpty()) Property.NONE else Property.VISIBLE
     val existingLayer = style.getLayerAs<LineLayer>(ISOBAR_LAYER_ID)
     if (existingLayer != null) {
-        existingLayer.setProperties(
-            PropertyFactory.visibility(if (features.isEmpty()) Property.NONE else Property.VISIBLE)
-        )
+        existingLayer.setProperties(PropertyFactory.visibility(visibility))
     } else {
         val lineLayer = LineLayer(ISOBAR_LAYER_ID, ISOBAR_SOURCE_ID).withProperties(
             PropertyFactory.lineColor(MapIsobarStroke.toArgb()),
@@ -589,13 +683,36 @@ private fun syncIsobarLayer(
             PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
             PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND),
             PropertyFactory.lineOpacity(0.86f),
-            PropertyFactory.visibility(if (features.isEmpty()) Property.NONE else Property.VISIBLE)
+            PropertyFactory.visibility(visibility)
         )
         val anchor = resolveAnchorLayerId(style)
         if (anchor != null) {
             style.addLayerBelow(lineLayer, anchor)
         } else {
             style.addLayer(lineLayer)
+        }
+    }
+    val existingLabelLayer = style.getLayerAs<SymbolLayer>(ISOBAR_LABEL_LAYER_ID)
+    if (existingLabelLayer != null) {
+        existingLabelLayer.setProperties(PropertyFactory.visibility(visibility))
+    } else {
+        val labelLayer = SymbolLayer(ISOBAR_LABEL_LAYER_ID, ISOBAR_SOURCE_ID).withProperties(
+            PropertyFactory.symbolPlacement(Property.SYMBOL_PLACEMENT_LINE),
+            PropertyFactory.symbolSpacing(260f),
+            PropertyFactory.textField(Expression.get("label")),
+            PropertyFactory.textFont(arrayOf("Noto Sans Bold")),
+            PropertyFactory.textSize(11f),
+            PropertyFactory.textColor(MapIsobarStroke.toArgb()),
+            PropertyFactory.textHaloColor(MapCanvasFallbackBg.toArgb()),
+            PropertyFactory.textHaloWidth(1.8f),
+            PropertyFactory.textMaxAngle(30f),
+            PropertyFactory.visibility(visibility)
+        )
+        val anchor = resolveAnchorLayerId(style)
+        if (anchor != null) {
+            style.addLayerBelow(labelLayer, anchor)
+        } else {
+            style.addLayer(labelLayer)
         }
     }
 }
@@ -611,6 +728,7 @@ private fun syncIsothermLayer(
             val coords = contour.points.map { Point.fromLngLat(it.longitude, it.latitude) }
             Feature.fromGeometry(LineString.fromLngLats(coords)).apply {
                 addNumberProperty("tempC", contour.temperatureC)
+                addStringProperty("label", "${contour.temperatureC}°")
             }
         }
     val freezingFeatures = isotherms
@@ -619,6 +737,7 @@ private fun syncIsothermLayer(
             val coords = contour.points.map { Point.fromLngLat(it.longitude, it.latitude) }
             Feature.fromGeometry(LineString.fromLngLats(coords)).apply {
                 addNumberProperty("tempC", contour.temperatureC)
+                addStringProperty("label", "${contour.temperatureC}°")
             }
         }
 
@@ -631,11 +750,10 @@ private fun syncIsothermLayer(
     }
 
     val anchor = resolveAnchorLayerId(style)
+    val standardVis = if (standardFeatures.isEmpty()) Property.NONE else Property.VISIBLE
     val existingStandardLayer = style.getLayerAs<LineLayer>(ISOTHERM_LAYER_ID)
     if (existingStandardLayer != null) {
-        existingStandardLayer.setProperties(
-            PropertyFactory.visibility(if (standardFeatures.isEmpty()) Property.NONE else Property.VISIBLE)
-        )
+        existingStandardLayer.setProperties(PropertyFactory.visibility(standardVis))
     } else {
         val standardLayer = LineLayer(ISOTHERM_LAYER_ID, ISOTHERM_SOURCE_ID).withProperties(
             PropertyFactory.lineColor(MapIsothermStroke.toArgb()),
@@ -643,12 +761,34 @@ private fun syncIsothermLayer(
             PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
             PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND),
             PropertyFactory.lineOpacity(0.76f),
-            PropertyFactory.visibility(if (standardFeatures.isEmpty()) Property.NONE else Property.VISIBLE)
+            PropertyFactory.visibility(standardVis)
         )
         if (anchor != null) {
             style.addLayerBelow(standardLayer, anchor)
         } else {
             style.addLayer(standardLayer)
+        }
+    }
+    val existingStandardLabel = style.getLayerAs<SymbolLayer>(ISOTHERM_LABEL_LAYER_ID)
+    if (existingStandardLabel != null) {
+        existingStandardLabel.setProperties(PropertyFactory.visibility(standardVis))
+    } else {
+        val labelLayer = SymbolLayer(ISOTHERM_LABEL_LAYER_ID, ISOTHERM_SOURCE_ID).withProperties(
+            PropertyFactory.symbolPlacement(Property.SYMBOL_PLACEMENT_LINE),
+            PropertyFactory.symbolSpacing(260f),
+            PropertyFactory.textField(Expression.get("label")),
+            PropertyFactory.textFont(arrayOf("Noto Sans Bold")),
+            PropertyFactory.textSize(10.5f),
+            PropertyFactory.textColor(MapIsothermStroke.toArgb()),
+            PropertyFactory.textHaloColor(MapCanvasFallbackBg.toArgb()),
+            PropertyFactory.textHaloWidth(1.6f),
+            PropertyFactory.textMaxAngle(30f),
+            PropertyFactory.visibility(standardVis)
+        )
+        if (anchor != null) {
+            style.addLayerBelow(labelLayer, anchor)
+        } else {
+            style.addLayer(labelLayer)
         }
     }
 
@@ -660,11 +800,10 @@ private fun syncIsothermLayer(
         style.addSource(GeoJsonSource(ISOTHERM_FREEZING_SOURCE_ID, freezingCollection))
     }
 
+    val freezingVis = if (freezingFeatures.isEmpty()) Property.NONE else Property.VISIBLE
     val existingFreezingLayer = style.getLayerAs<LineLayer>(ISOTHERM_FREEZING_LAYER_ID)
     if (existingFreezingLayer != null) {
-        existingFreezingLayer.setProperties(
-            PropertyFactory.visibility(if (freezingFeatures.isEmpty()) Property.NONE else Property.VISIBLE)
-        )
+        existingFreezingLayer.setProperties(PropertyFactory.visibility(freezingVis))
     } else {
         val freezingLayer = LineLayer(ISOTHERM_FREEZING_LAYER_ID, ISOTHERM_FREEZING_SOURCE_ID).withProperties(
             PropertyFactory.lineColor(MapIsothermFreezingStroke.toArgb()),
@@ -673,12 +812,262 @@ private fun syncIsothermLayer(
             PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
             PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND),
             PropertyFactory.lineOpacity(0.95f),
-            PropertyFactory.visibility(if (freezingFeatures.isEmpty()) Property.NONE else Property.VISIBLE)
+            PropertyFactory.visibility(freezingVis)
         )
         if (anchor != null) {
             style.addLayerBelow(freezingLayer, anchor)
         } else {
             style.addLayer(freezingLayer)
         }
+    }
+    val existingFreezingLabel = style.getLayerAs<SymbolLayer>(ISOTHERM_FREEZING_LABEL_LAYER_ID)
+    if (existingFreezingLabel != null) {
+        existingFreezingLabel.setProperties(PropertyFactory.visibility(freezingVis))
+    } else {
+        val freezingLabelLayer = SymbolLayer(ISOTHERM_FREEZING_LABEL_LAYER_ID, ISOTHERM_FREEZING_SOURCE_ID).withProperties(
+            PropertyFactory.symbolPlacement(Property.SYMBOL_PLACEMENT_LINE),
+            PropertyFactory.symbolSpacing(220f),
+            PropertyFactory.textField(Expression.get("label")),
+            PropertyFactory.textFont(arrayOf("Noto Sans Bold")),
+            PropertyFactory.textSize(11f),
+            PropertyFactory.textColor(MapIsothermFreezingStroke.toArgb()),
+            PropertyFactory.textHaloColor(MapCanvasFallbackBg.toArgb()),
+            PropertyFactory.textHaloWidth(1.8f),
+            PropertyFactory.textMaxAngle(30f),
+            PropertyFactory.visibility(freezingVis)
+        )
+        if (anchor != null) {
+            style.addLayerBelow(freezingLabelLayer, anchor)
+        } else {
+            style.addLayer(freezingLabelLayer)
+        }
+    }
+}
+
+private fun syncFocusCityLayer(
+    style: Style,
+    lat: Double,
+    lon: Double,
+    visible: Boolean
+) {
+    if (!style.isFullyLoaded) return
+    val collection = FeatureCollection.fromFeature(
+        Feature.fromGeometry(Point.fromLngLat(lon, lat))
+    )
+    val existingSource = style.getSourceAs<GeoJsonSource>(FOCUS_CITY_SOURCE_ID)
+    if (existingSource != null) {
+        existingSource.setGeoJson(collection)
+    } else {
+        style.addSource(GeoJsonSource(FOCUS_CITY_SOURCE_ID, collection))
+    }
+    val vis = if (visible) Property.VISIBLE else Property.NONE
+    val existingLayer = style.getLayerAs<CircleLayer>(FOCUS_CITY_LAYER_ID)
+    if (existingLayer != null) {
+        existingLayer.setProperties(PropertyFactory.visibility(vis))
+    } else {
+        style.addLayer(
+            CircleLayer(FOCUS_CITY_LAYER_ID, FOCUS_CITY_SOURCE_ID).withProperties(
+                PropertyFactory.circleRadius(6f),
+                PropertyFactory.circleColor(SunCoreGold.toArgb()),
+                PropertyFactory.circleStrokeColor(MapCanvasFallbackBg.toArgb()),
+                PropertyFactory.circleStrokeWidth(2.2f),
+                PropertyFactory.visibility(vis)
+            )
+        )
+    }
+}
+
+private fun syncTemperatureSpotsLayer(
+    style: Style,
+    spots: List<TemperatureSpotMarker>
+) {
+    if (!style.isFullyLoaded) return
+    val priorityFeatures = mutableListOf<Feature>()
+    val regionalFeatures = mutableListOf<Feature>()
+    for (spot in spots) {
+        val isNamed = spot.isPriorityCity && !spot.placeLabel.isNullOrBlank()
+        val label = if (isNamed) "${spot.placeLabel} · ${spot.temperatureC}°" else "${spot.temperatureC}°"
+        val feature = Feature.fromGeometry(Point.fromLngLat(spot.longitude, spot.latitude)).apply {
+            addStringProperty("label", label)
+        }
+        if (isNamed) {
+            priorityFeatures.add(feature)
+        } else {
+            regionalFeatures.add(feature)
+        }
+    }
+
+    val priorityCollection = FeatureCollection.fromFeatures(priorityFeatures)
+    val existingPrioritySource = style.getSourceAs<GeoJsonSource>(TEMP_SPOTS_PRIORITY_SOURCE_ID)
+    if (existingPrioritySource != null) {
+        existingPrioritySource.setGeoJson(priorityCollection)
+    } else {
+        style.addSource(GeoJsonSource(TEMP_SPOTS_PRIORITY_SOURCE_ID, priorityCollection))
+    }
+    val priorityVis = if (priorityFeatures.isEmpty()) Property.NONE else Property.VISIBLE
+    val existingPriorityLayer = style.getLayerAs<SymbolLayer>(TEMP_SPOTS_PRIORITY_LAYER_ID)
+    if (existingPriorityLayer != null) {
+        existingPriorityLayer.setProperties(PropertyFactory.visibility(priorityVis))
+    } else {
+        style.addLayer(
+            SymbolLayer(TEMP_SPOTS_PRIORITY_LAYER_ID, TEMP_SPOTS_PRIORITY_SOURCE_ID).withProperties(
+                PropertyFactory.textField(Expression.get("label")),
+                PropertyFactory.textFont(arrayOf("Noto Sans Bold")),
+                PropertyFactory.textSize(13f),
+                PropertyFactory.textColor(SunCoreGold.toArgb()),
+                PropertyFactory.textHaloColor(MapCanvasFallbackBg.toArgb()),
+                PropertyFactory.textHaloWidth(2.4f),
+                PropertyFactory.textPadding(12f),
+                PropertyFactory.textAllowOverlap(false),
+                PropertyFactory.textIgnorePlacement(false),
+                PropertyFactory.visibility(priorityVis)
+            )
+        )
+    }
+
+    val regionalCollection = FeatureCollection.fromFeatures(regionalFeatures)
+    val existingRegionalSource = style.getSourceAs<GeoJsonSource>(TEMP_SPOTS_REGIONAL_SOURCE_ID)
+    if (existingRegionalSource != null) {
+        existingRegionalSource.setGeoJson(regionalCollection)
+    } else {
+        style.addSource(GeoJsonSource(TEMP_SPOTS_REGIONAL_SOURCE_ID, regionalCollection))
+    }
+    val regionalVis = if (regionalFeatures.isEmpty()) Property.NONE else Property.VISIBLE
+    val existingRegionalLayer = style.getLayerAs<SymbolLayer>(TEMP_SPOTS_REGIONAL_LAYER_ID)
+    if (existingRegionalLayer != null) {
+        existingRegionalLayer.setProperties(PropertyFactory.visibility(regionalVis))
+    } else {
+        style.addLayerBelow(
+            SymbolLayer(TEMP_SPOTS_REGIONAL_LAYER_ID, TEMP_SPOTS_REGIONAL_SOURCE_ID).withProperties(
+                PropertyFactory.textField(Expression.get("label")),
+                PropertyFactory.textFont(arrayOf("Noto Sans Bold")),
+                PropertyFactory.textSize(12f),
+                PropertyFactory.textColor(PureWhite.toArgb()),
+                PropertyFactory.textHaloColor(MapCanvasFallbackBg.toArgb()),
+                PropertyFactory.textHaloWidth(2.2f),
+                PropertyFactory.textPadding(14f),
+                PropertyFactory.textAllowOverlap(false),
+                PropertyFactory.textIgnorePlacement(false),
+                PropertyFactory.visibility(regionalVis)
+            ),
+            TEMP_SPOTS_PRIORITY_LAYER_ID
+        )
+    }
+}
+
+private fun syncPressureCentersLayer(
+    style: Style,
+    centers: List<PressureCenterMarker>
+) {
+    if (!style.isFullyLoaded) return
+    val highFeatures = centers
+        .filter { it.isHigh }
+        .map { center ->
+            Feature.fromGeometry(Point.fromLngLat(center.longitude, center.latitude)).apply {
+                addStringProperty("label", "H\n${center.pressureHpa}")
+            }
+        }
+    val lowFeatures = centers
+        .filter { !it.isHigh }
+        .map { center ->
+            Feature.fromGeometry(Point.fromLngLat(center.longitude, center.latitude)).apply {
+                addStringProperty("label", "L\n${center.pressureHpa}")
+            }
+        }
+
+    fun syncCenterSubset(
+        sourceId: String,
+        layerId: String,
+        features: List<Feature>,
+        colorInt: Int
+    ) {
+        val collection = FeatureCollection.fromFeatures(features)
+        val existingSource = style.getSourceAs<GeoJsonSource>(sourceId)
+        if (existingSource != null) {
+            existingSource.setGeoJson(collection)
+        } else {
+            style.addSource(GeoJsonSource(sourceId, collection))
+        }
+        val vis = if (features.isEmpty()) Property.NONE else Property.VISIBLE
+        val existingLayer = style.getLayerAs<SymbolLayer>(layerId)
+        if (existingLayer != null) {
+            existingLayer.setProperties(PropertyFactory.visibility(vis))
+        } else {
+            style.addLayer(
+                SymbolLayer(layerId, sourceId).withProperties(
+                    PropertyFactory.textField(Expression.get("label")),
+                    PropertyFactory.textFont(arrayOf("Noto Sans Bold")),
+                    PropertyFactory.textSize(14f),
+                    PropertyFactory.textColor(colorInt),
+                    PropertyFactory.textHaloColor(MapCanvasFallbackBg.toArgb()),
+                    PropertyFactory.textHaloWidth(2.4f),
+                    PropertyFactory.textPadding(10f),
+                    PropertyFactory.textAllowOverlap(false),
+                    PropertyFactory.visibility(vis)
+                )
+            )
+        }
+    }
+
+    syncCenterSubset(PRESSURE_HIGH_SOURCE_ID, PRESSURE_HIGH_LAYER_ID, highFeatures, MapPressureHighBadge.toArgb())
+    syncCenterSubset(PRESSURE_LOW_SOURCE_ID, PRESSURE_LOW_LAYER_ID, lowFeatures, MapPressureLowBadge.toArgb())
+}
+
+private fun syncTappedReticleLayer(
+    style: Style,
+    lat: Double?,
+    lon: Double?
+) {
+    if (!style.isFullyLoaded) return
+    val features = if (lat != null && lon != null) {
+        listOf(Feature.fromGeometry(Point.fromLngLat(lon, lat)))
+    } else {
+        emptyList()
+    }
+    val collection = FeatureCollection.fromFeatures(features)
+    val existingSource = style.getSourceAs<GeoJsonSource>(TAPPED_RETICLE_SOURCE_ID)
+    if (existingSource != null) {
+        existingSource.setGeoJson(collection)
+    } else {
+        style.addSource(GeoJsonSource(TAPPED_RETICLE_SOURCE_ID, collection))
+    }
+    val vis = if (features.isEmpty()) Property.NONE else Property.VISIBLE
+    val existingGlow = style.getLayerAs<CircleLayer>(TAPPED_RETICLE_GLOW_LAYER_ID)
+    if (existingGlow != null) {
+        existingGlow.setProperties(PropertyFactory.visibility(vis))
+    } else {
+        style.addLayer(
+            CircleLayer(TAPPED_RETICLE_GLOW_LAYER_ID, TAPPED_RETICLE_SOURCE_ID).withProperties(
+                PropertyFactory.circleRadius(16f),
+                PropertyFactory.circleColor(MapHudReticleGlow.toArgb()),
+                PropertyFactory.visibility(vis)
+            )
+        )
+    }
+    val existingRing = style.getLayerAs<CircleLayer>(TAPPED_RETICLE_RING_LAYER_ID)
+    if (existingRing != null) {
+        existingRing.setProperties(PropertyFactory.visibility(vis))
+    } else {
+        style.addLayer(
+            CircleLayer(TAPPED_RETICLE_RING_LAYER_ID, TAPPED_RETICLE_SOURCE_ID).withProperties(
+                PropertyFactory.circleRadius(11f),
+                PropertyFactory.circleColor(Transparent.toArgb()),
+                PropertyFactory.circleStrokeColor(MapHudReticleCore.toArgb()),
+                PropertyFactory.circleStrokeWidth(2.4f),
+                PropertyFactory.visibility(vis)
+            )
+        )
+    }
+    val existingCore = style.getLayerAs<CircleLayer>(TAPPED_RETICLE_CORE_LAYER_ID)
+    if (existingCore != null) {
+        existingCore.setProperties(PropertyFactory.visibility(vis))
+    } else {
+        style.addLayer(
+            CircleLayer(TAPPED_RETICLE_CORE_LAYER_ID, TAPPED_RETICLE_SOURCE_ID).withProperties(
+                PropertyFactory.circleRadius(4f),
+                PropertyFactory.circleColor(SunCoreGold.toArgb()),
+                PropertyFactory.visibility(vis)
+            )
+        )
     }
 }

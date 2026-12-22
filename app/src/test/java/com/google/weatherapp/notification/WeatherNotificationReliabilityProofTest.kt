@@ -37,6 +37,7 @@ class WeatherNotificationReliabilityProofTest {
         WeatherNotificationScheduler.alarmSchedulerOverride = null
         WeatherNotificationHelper.notificationDispatcherOverride = null
         WeatherNotificationHelper.areNotificationsEnabledOverride = null
+        com.google.weatherapp.data.local.NetworkStatusHelper.isOnlineOverride = null
     }
 
     // =========================================================================
@@ -1025,6 +1026,9 @@ class WeatherNotificationReliabilityProofTest {
         // Rain and severe alerts have separate persistent IDs
         assertEquals(4002, WeatherNotificationHelper.NOTIFICATION_ID_RAIN)
         assertEquals(4003, WeatherNotificationHelper.NOTIFICATION_ID_SEVERE)
+        assertEquals("weather_emergency", WeatherNotificationHelper.CHANNEL_EMERGENCY)
+        assertEquals("weather_nowcast", WeatherNotificationHelper.CHANNEL_NOWCAST)
+        assertEquals("weather_advisories", WeatherNotificationHelper.CHANNEL_ADVISORIES)
     }
 
     // =========================================================================
@@ -1545,10 +1549,10 @@ class WeatherNotificationReliabilityProofTest {
         val testZone = ZoneId.of("UTC")
         val fixedNow = java.time.LocalDateTime.of(2026, 10, 31, 12, 0)
         val times = listOf(
-            "2026-10-31T12:00", // +0 min (active now, 0.8mm)
-            "2026-10-31T12:15", // +15 min (active, 0.4mm)
-            "2026-10-31T12:30", // +30 min (stopping, 0.0mm, pop 10%)
-            "2026-10-31T12:45"
+            "2026-10-31T12:15", // [12:00..12:15) +0 min (active now, 0.8mm)
+            "2026-10-31T12:30", // [12:15..12:30) +15 min (active, 0.4mm)
+            "2026-10-31T12:45", // [12:30..12:45) +30 min (stopping, 0.0mm, pop 10%)
+            "2026-10-31T13:00"
         )
         val precips = listOf(0.8, 0.4, 0.0, 0.0)
         val pops = listOf(90, 70, 10, 0)
@@ -1911,5 +1915,215 @@ class WeatherNotificationReliabilityProofTest {
         // At 19:00 (after 17:00), daytime gale has passed and live wind is 12 km/h -> must not dispatch
         val sentEvening = WeatherNotificationHelper.showGaleWindNotification(context, data, currentLocalHour = 19)
         assertFalse("Must not fire daytime gale wind alert in the evening when live wind is calm", sentEvening)
+    }
+
+    @Test
+    fun testOfficialAlertIdentityEscalationDeduplicationAndSplitChannels() {
+        val zone = ZoneId.of("Africa/Johannesburg")
+        TimeZone.setDefault(TimeZone.getTimeZone(zone))
+        val fakePrefs = FakeSharedPreferences()
+        val context = FakeContext(fakePrefs)
+
+        val dispatched = mutableListOf<Pair<Int, String>>()
+        WeatherNotificationHelper.areNotificationsEnabledOverride = { true }
+        WeatherNotificationHelper.notificationDispatcherOverride = { _, channelId, notifId, _, _, _, _, _ ->
+            dispatched.add(notifId to channelId)
+            true
+        }
+
+        val t1000 = LocalDate.of(2026, 11, 2).atTime(10, 0).atZone(zone).toInstant().toEpochMilli()
+        val baseAlert = com.google.weatherapp.data.model.OfficialWeatherAlert(
+            title = "Thunderstorm Watch",
+            severity = SeverityRiskLevel.HIGH,
+            eventType = "Thunderstorm",
+            source = "SAWS",
+            areaName = "Gauteng",
+            expiresEpochMs = t1000 + 8 * 3600_000L
+        )
+        val data1 = WeatherDashboardData(
+            hero = HeroWeather(24, 24, 28, 16, "Cloudy", null, true, "Randburg", SkyThemeType.OVERCAST, lastUpdatedEpochMs = t1000),
+            alert = SevereAlertInfo(
+                riskLevel = SeverityRiskLevel.HIGH,
+                thunderstormProbability = 45,
+                title = baseAlert.title,
+                subtitle = "Storm watch",
+                isVisible = true,
+                officialAlerts = listOf(baseAlert),
+                sourceLabel = "SAWS",
+                hourlyStormProbabilities = listOf(45, 30, 20, 10, 0, 0)
+            ),
+            dailyList = listOf(DailyItem("Today", "11/2", 16, 28, 40, null, "Cloudy", "10 km/h", "15 km/h")),
+            hourlyList = emptyList(),
+            telemetry = BentoTelemetry(10, "N", 15, 0.0, 4, "Moderate", 60, 14, 1012, "05:30", "18:30"),
+            timezone = "Africa/Johannesburg"
+        )
+
+        // 1. Initial HIGH official alert fires on CHANNEL_EMERGENCY
+        WeatherNotificationScheduler.checkAndDispatchEventAlerts(context, data1, t1000)
+        assertEquals(1, dispatched.size)
+        assertEquals(WeatherNotificationHelper.NOTIFICATION_ID_SEVERE to WeatherNotificationHelper.CHANNEL_EMERGENCY, dispatched.last())
+
+        // 2. Same unchanged active alert 1h later must NOT re-spam
+        val t1100 = t1000 + 3600_000L
+        val dataSame = data1.copy(hero = data1.hero.copy(lastUpdatedEpochMs = t1100))
+        WeatherNotificationScheduler.checkAndDispatchEventAlerts(context, dataSame, t1100)
+        assertEquals("Unchanged active official alert must not re-spam", 1, dispatched.size)
+
+        // 3. Same fingerprint escalates HIGH -> SEVERE 90 min later -> MUST bypass 6h cooldown!
+        val t1130 = t1000 + 90 * 60_000L
+        val escalatedAlert = baseAlert.copy(title = "Tornado Warning", severity = SeverityRiskLevel.SEVERE)
+        val dataEscalated = data1.copy(
+            hero = data1.hero.copy(lastUpdatedEpochMs = t1130),
+            alert = data1.alert.copy(
+                riskLevel = SeverityRiskLevel.SEVERE,
+                title = escalatedAlert.title,
+                officialAlerts = listOf(escalatedAlert)
+            )
+        )
+        WeatherNotificationScheduler.checkAndDispatchEventAlerts(context, dataEscalated, t1130)
+        assertEquals("Escalated SEVERE alert must bypass cooldown", 2, dispatched.size)
+
+        // 4. Brand-new different official alert within 6h also bypasses cooldown!
+        val t1200 = t1000 + 2 * 3600_000L
+        val flashFlood = com.google.weatherapp.data.model.OfficialWeatherAlert(
+            title = "Flash Flood Warning",
+            severity = SeverityRiskLevel.SEVERE,
+            eventType = "Flash Flood",
+            source = "SAWS",
+            areaName = "Gauteng",
+            expiresEpochMs = t1200 + 6 * 3600_000L
+        )
+        val dataFlood = dataEscalated.copy(
+            hero = dataEscalated.hero.copy(lastUpdatedEpochMs = t1200),
+            alert = dataEscalated.alert.copy(title = flashFlood.title, officialAlerts = listOf(flashFlood))
+        )
+        WeatherNotificationScheduler.checkAndDispatchEventAlerts(context, dataFlood, t1200)
+        assertEquals("Brand-new official warning must bypass flat 6h cooldown", 3, dispatched.size)
+    }
+
+    @Test
+    fun testRainLifecycle_OnsetZeroBriefingBufferExemptionPairedClearingAndElapsedTrim() {
+        val zone = ZoneId.of("Europe/London")
+        TimeZone.setDefault(TimeZone.getTimeZone(zone))
+        val fakePrefs = FakeSharedPreferences()
+        val prefs = NotificationPreferences(fakePrefs)
+        val context = FakeContext(fakePrefs)
+
+        val dispatched = mutableListOf<Triple<Int, String, String>>()
+        WeatherNotificationHelper.areNotificationsEnabledOverride = { true }
+        WeatherNotificationHelper.notificationDispatcherOverride = { _, channelId, notifId, _, concise, expanded, _, _ ->
+            dispatched.add(Triple(notifId, channelId, "$concise\n$expanded"))
+            true
+        }
+
+        // Morning briefing fires at 07:30
+        val t0730 = LocalDate.of(2026, 11, 2).atTime(7, 30).atZone(zone).toInstant().toEpochMilli()
+        prefs.recordMorningNotificationPosted(t0730, zone)
+
+        // 07:45 (inside 1h briefing buffer): onset == 0 Rain Start MUST fire on CHANNEL_NOWCAST with elapsed intervals trimmed
+        val t0745 = LocalDate.of(2026, 11, 2).atTime(7, 45).atZone(zone).toInstant().toEpochMilli()
+        val rainStartData = WeatherDashboardData(
+            hero = HeroWeather(14, 14, 16, 10, "Rain", null, true, "London", SkyThemeType.RAIN, lastUpdatedEpochMs = t0730),
+            alert = SevereAlertInfo(SeverityRiskLevel.LOW, 0, "", "", false),
+            dailyList = listOf(DailyItem("Today", "11/2", 10, 16, 80, null, "Rain", "10 km/h", "15 km/h")),
+            hourlyList = emptyList(),
+            telemetry = BentoTelemetry(15, "W", 20, 1.5, 2, "Low", 85, 11, 1009, "07:00", "16:30"),
+            nowcast = PrecipitationNowcast(
+                summaryText = "Rain starting in ~15 min",
+                isPrecipitationImminent = true,
+                nextPrecipitationOnsetMinutes = 15, // after 15m elapsed since 07:30 -> onset == 0!
+                maxRateMmH = 2.0,
+                isHighRes15Min = true,
+                intervals = listOf(
+                    com.google.weatherapp.data.model.MinutelyPrecipInterval(0, "07:30", 0.0, 10, 0),
+                    com.google.weatherapp.data.model.MinutelyPrecipInterval(15, "07:45", 0.5, 80, 61),
+                    com.google.weatherapp.data.model.MinutelyPrecipInterval(30, "08:00", 0.5, 80, 61)
+                )
+            ),
+            timezone = "Europe/London"
+        )
+        WeatherNotificationScheduler.checkAndDispatchEventAlerts(context, rainStartData, t0745)
+        assertEquals(1, dispatched.size)
+        assertEquals(WeatherNotificationHelper.NOTIFICATION_ID_RAIN, dispatched[0].first)
+        assertEquals(WeatherNotificationHelper.CHANNEL_NOWCAST, dispatched[0].second)
+        assertTrue("Expected ~30 min remaining after trimming elapsed 15m slot, got ${dispatched[0].third}", dispatched[0].third.contains("~30 min"))
+
+        // 08:15 (30 min after Rain Start): Rain Clearing Soon MUST bypass Rain Start's 3h cooldown!
+        val t0815 = LocalDate.of(2026, 11, 2).atTime(8, 15).atZone(zone).toInstant().toEpochMilli()
+        val clearingData = rainStartData.copy(
+            hero = rainStartData.hero.copy(lastUpdatedEpochMs = t0815),
+            nowcast = PrecipitationNowcast(
+                summaryText = "Rain stopping in ~20 min",
+                isPrecipitationImminent = true,
+                nextPrecipitationOnsetMinutes = null,
+                maxRateMmH = 1.0,
+                rainCessationMinutes = 20,
+                isHighRes15Min = true
+            )
+        )
+        WeatherNotificationScheduler.checkAndDispatchEventAlerts(context, clearingData, t0815)
+        assertEquals("Rain Clearing must pair with Rain Start within 3h window", 2, dispatched.size)
+        assertEquals(WeatherNotificationHelper.NOTIFICATION_ID_RAIN_CESSATION, dispatched[1].first)
+        assertEquals(WeatherNotificationHelper.CHANNEL_NOWCAST, dispatched[1].second)
+    }
+
+    @Test
+    fun testReceiverFreshnessGuardAndMute24hAndAdvisoryChannels() {
+        val zone = ZoneId.of("Europe/Berlin")
+        TimeZone.setDefault(TimeZone.getTimeZone(zone))
+        val fakePrefs = FakeSharedPreferences()
+        val prefs = NotificationPreferences(fakePrefs)
+        val context = FakeContext(fakePrefs)
+        val localSource = com.google.weatherapp.data.local.WeatherLocalDataSource(context)
+        val receiver = WeatherNotificationReceiver()
+        WeatherNotificationReceiver.preferencesProvider = { prefs }
+
+        val nowMs = System.currentTimeMillis()
+        val staleData = WeatherDashboardData(
+            hero = HeroWeather(16, 16, 20, 10, "Clear", null, true, "Berlin", SkyThemeType.CLEAR_DAY, lastUpdatedEpochMs = nowMs - 60 * 60_000L),
+            alert = SevereAlertInfo(SeverityRiskLevel.LOW, 0, "", "", false),
+            dailyList = listOf(DailyItem("Today", WeatherMapperForTestHelper.todayDateStr(zone), 10, 20, 0, null, "Clear", "10 km/h", "15 km/h")),
+            hourlyList = emptyList(),
+            telemetry = BentoTelemetry(10, "N", 15, 0.0, 2, "Low", 50, 5, 1015, "07:00", "17:00"),
+            timezone = "Europe/Berlin"
+        )
+        localSource.saveDeviceWeather(staleData)
+        com.google.weatherapp.data.local.NetworkStatusHelper.isOnlineOverride = { true }
+        val onlineResolved = receiver.resolveImmediateBriefingData(context, prefs, nowMs)
+        assertEquals("Stale (>45m) cache when online must defer to expedited fetch (return null)", null, onlineResolved)
+
+        com.google.weatherapp.data.local.NetworkStatusHelper.isOnlineOverride = { false }
+        val offlineResolved = receiver.resolveImmediateBriefingData(context, prefs, nowMs)
+        assertNotNull("Stale cache when offline must still resolve for offline briefing", offlineResolved)
+
+        // Mute 24h via action blocks non-emergency heat/AQI/UV, keeps emergency SEVERE active, and routes Heat to CHANNEL_ADVISORIES
+        val dispatchedChannels = mutableListOf<String>()
+        WeatherNotificationHelper.areNotificationsEnabledOverride = { true }
+        WeatherNotificationHelper.notificationDispatcherOverride = { _, channelId, _, _, _, _, _, _ ->
+            dispatchedChannels.add(channelId)
+            true
+        }
+        val afternoon = LocalDate.of(2026, 11, 2).atTime(14, 0).atZone(zone).toInstant().toEpochMilli()
+        val heatData = WeatherDashboardData(
+            hero = HeroWeather(37, 41, 37, 21, "Sunny", null, true, "Berlin", SkyThemeType.CLEAR_DAY, lastUpdatedEpochMs = afternoon),
+            alert = SevereAlertInfo(SeverityRiskLevel.LOW, 0, "", "", false),
+            dailyList = listOf(DailyItem("Today", "11/2", 21, 37, 0, null, "Sunny", "10 km/h", "15 km/h", feelsLikeMaxTemp = 41)),
+            hourlyList = emptyList(),
+            telemetry = BentoTelemetry(10, "E", 15, 0.0, 9, "Very High", 30, 14, 1012, "06:00", "18:00"),
+            timezone = "Europe/Berlin"
+        )
+        WeatherNotificationScheduler.checkAndDispatchEventAlerts(context, heatData, afternoon)
+        assertEquals(listOf(WeatherNotificationHelper.CHANNEL_ADVISORIES), dispatchedChannels)
+
+        prefs.muteNonEmergencyAlertsFor(now = afternoon)
+        assertTrue(prefs.isNonEmergencyMuted(afternoon + 3600_000L))
+        assertFalse(prefs.canTriggerNonEmergencyEventAlert(afternoon + 3600_000L))
+    }
+
+    private object WeatherMapperForTestHelper {
+        fun todayDateStr(zone: ZoneId): String {
+            val d = LocalDate.now(zone)
+            return "${d.monthValue}/${d.dayOfMonth}"
+        }
     }
 }

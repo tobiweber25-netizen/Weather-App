@@ -3,9 +3,11 @@ package com.google.weatherapp.data.repository
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.google.weatherapp.data.api.OpenMeteoAirQualityCurrent
+import com.google.weatherapp.data.local.AdaptiveModelAdjustments
 import com.google.weatherapp.data.model.EnsembleDispersion
 import kotlin.math.abs
 import kotlin.math.ceil
+import kotlin.math.exp
 import kotlin.math.floor
 import kotlin.math.ln
 import kotlin.math.pow
@@ -25,6 +27,13 @@ internal object WeatherConsensus {
     internal const val MODEL_UKMO = "ukmo_seamless"
     internal const val MODEL_ICON = "icon_seamless"
     internal const val MODEL_GFS = "gfs_seamless"
+    internal const val MODEL_METEOFRANCE = "meteofrance_seamless"
+    internal const val MODEL_GEM = "gem_seamless"
+    internal const val MODEL_JMA = "jma_seamless"
+    internal const val MODEL_METNO = "metno_seamless"
+    internal const val MODEL_BOM = "bom_access_global"
+    internal const val MODEL_KNMI = "knmi_seamless"
+    internal const val MODEL_ITALIA_METEO = "italia_meteo_arpae_icon_2i"
 
     internal val ALL_OPEN_METEO_MODELS = listOf(
         MODEL_BEST_MATCH,
@@ -32,7 +41,14 @@ internal object WeatherConsensus {
         MODEL_ECMWF_AIFS,
         MODEL_UKMO,
         MODEL_ICON,
-        MODEL_GFS
+        MODEL_GFS,
+        MODEL_METEOFRANCE,
+        MODEL_GEM,
+        MODEL_JMA,
+        MODEL_METNO,
+        MODEL_BOM,
+        MODEL_KNMI,
+        MODEL_ITALIA_METEO
     )
 
     private val GLOBAL_BASE_MODELS = listOf(
@@ -40,26 +56,44 @@ internal object WeatherConsensus {
         MODEL_UKMO,
         MODEL_ICON,
         MODEL_GFS,
-        MODEL_ECMWF_AIFS
+        MODEL_ECMWF_AIFS,
+        MODEL_METEOFRANCE,
+        MODEL_GEM,
+        MODEL_JMA,
+        MODEL_METNO,
+        MODEL_BOM,
+        MODEL_KNMI,
+        MODEL_ITALIA_METEO
     )
 
     private val REGIONAL_SEAMLESS_BASE_MODELS = setOf(
         MODEL_UKMO,
         MODEL_ICON,
-        MODEL_GFS
+        MODEL_GFS,
+        MODEL_METEOFRANCE,
+        MODEL_GEM,
+        MODEL_JMA,
+        MODEL_METNO,
+        MODEL_BOM,
+        MODEL_KNMI,
+        MODEL_ITALIA_METEO
     )
 
     internal data class MultiModelHourSlot(
         val tempsByModel: Map<String, Double>,
         val precipByModel: Map<String, Double>,
-        val popByModel: Map<String, Int>
+        val popByModel: Map<String, Int>,
+        val windSpeedByModel: Map<String, Double> = emptyMap(),
+        val windGustsByModel: Map<String, Double> = emptyMap(),
+        val cloudCoverByModel: Map<String, Int> = emptyMap()
     )
 
     internal data class MultiModelConsensusData(
         val hourlyByTime: Map<String, MultiModelHourSlot>,
         val activeModels: List<String>,
         val hasDistinctRegionalModel: Boolean,
-        val promotedRegionalModelId: String? = null
+        val promotedRegionalModelId: String? = null,
+        val coastalDampedModels: Set<String> = emptySet()
     )
 
     internal data class AirQualitySummary(
@@ -81,11 +115,17 @@ internal object WeatherConsensus {
         val tempArrays = HashMap<String, List<Double?>>()
         val precipArrays = HashMap<String, List<Double?>>()
         val popArrays = HashMap<String, List<Int?>>()
+        val windArrays = HashMap<String, List<Double?>>()
+        val gustArrays = HashMap<String, List<Double?>>()
+        val cloudArrays = HashMap<String, List<Int?>>()
 
         for (model in ALL_OPEN_METEO_MODELS) {
             extractDoubleList(hourly, "temperature_2m_$model")?.let { tempArrays[model] = it }
             extractDoubleList(hourly, "precipitation_$model")?.let { precipArrays[model] = it }
             extractIntList(hourly, "precipitation_probability_$model")?.let { popArrays[model] = it }
+            extractDoubleList(hourly, "wind_speed_10m_$model")?.let { windArrays[model] = it }
+            extractDoubleList(hourly, "wind_gusts_10m_$model")?.let { gustArrays[model] = it }
+            extractIntList(hourly, "cloud_cover_$model")?.let { cloudArrays[model] = it }
         }
 
         if (tempArrays.isEmpty() && precipArrays.isEmpty()) return null
@@ -93,7 +133,7 @@ internal object WeatherConsensus {
         // Deduplicate best_match whenever it aliases one of the explicit global/seamless models
         // (e.g., in South Africa best_match == ecmwf_ifs; in US best_match == gfs_seamless (HRRR 3km);
         // in Germany best_match == icon_seamless (ICON-D2 2km); in UK best_match == ukmo_seamless (UKV 2km)).
-        // When best_match aliases a regional high-res seamless model, promote that model's weight so
+        // When best_match aliases a regional high-res seamless model, promote that model's weight <=48h so
         // HRRR / ICON-D2 / UKV retain top regional skill weight without double-counting!
         val bestTemps = tempArrays[MODEL_BEST_MATCH]
         val matchedBaseModel = if (bestTemps != null) {
@@ -116,6 +156,8 @@ internal object WeatherConsensus {
         }
         if (activeModels.isEmpty()) return null
 
+        val coastalDampedModels = detectCoastalDampedModels(activeModels, tempArrays, times.size)
+
         val hourlyByTime = LinkedHashMap<String, MultiModelHourSlot>(times.size)
         for (i in times.indices) {
             val tKey = times[i]
@@ -125,16 +167,25 @@ internal object WeatherConsensus {
             val temps = LinkedHashMap<String, Double>(activeModels.size)
             val precips = LinkedHashMap<String, Double>(activeModels.size)
             val pops = LinkedHashMap<String, Int>(activeModels.size)
+            val winds = LinkedHashMap<String, Double>(activeModels.size)
+            val gusts = LinkedHashMap<String, Double>(activeModels.size)
+            val clouds = LinkedHashMap<String, Int>(activeModels.size)
 
             for (model in activeModels) {
                 tempArrays[model]?.getOrNull(i)?.let { temps[model] = it }
                 precipArrays[model]?.getOrNull(i)?.let { precips[model] = it }
                 popArrays[model]?.getOrNull(i)?.let { pops[model] = it }
+                windArrays[model]?.getOrNull(i)?.let { winds[model] = it }
+                gustArrays[model]?.getOrNull(i)?.let { gusts[model] = it }
+                cloudArrays[model]?.getOrNull(i)?.let { clouds[model] = it }
             }
             hourlyByTime[tKey] = MultiModelHourSlot(
                 tempsByModel = temps,
                 precipByModel = precips,
-                popByModel = pops
+                popByModel = pops,
+                windSpeedByModel = winds,
+                windGustsByModel = gusts,
+                cloudCoverByModel = clouds
             )
         }
 
@@ -142,58 +193,76 @@ internal object WeatherConsensus {
             hourlyByTime = hourlyByTime,
             activeModels = activeModels,
             hasDistinctRegionalModel = activeModels.contains(MODEL_BEST_MATCH),
-            promotedRegionalModelId = promotedRegionalModelId
+            promotedRegionalModelId = promotedRegionalModelId,
+            coastalDampedModels = coastalDampedModels
         )
     }
 
     internal fun modelWeight(
         modelId: String,
         leadHours: Int,
-        promotedRegionalModelId: String? = null
+        promotedRegionalModelId: String? = null,
+        coastalDampedModels: Set<String> = emptySet(),
+        adaptiveAdjustments: AdaptiveModelAdjustments? = null
     ): Double {
         val baseWeight = baseModelWeight(modelId, leadHours)
-        if (promotedRegionalModelId != null && modelId == promotedRegionalModelId) {
-            return maxOf(baseWeight, baseModelWeight(MODEL_BEST_MATCH, leadHours))
+        val effective = if (leadHours <= 48 && promotedRegionalModelId != null && modelId == promotedRegionalModelId) {
+            maxOf(baseWeight, baseModelWeight(MODEL_BEST_MATCH, leadHours))
+        } else {
+            baseWeight
         }
-        return baseWeight
+        val coastalAdjusted = if (modelId in coastalDampedModels) effective * 0.5 else effective
+        val multiplier = adaptiveAdjustments?.weightMultipliers?.get(modelId) ?: 1.0
+        return coastalAdjusted * multiplier
     }
 
     private fun baseModelWeight(modelId: String, leadHours: Int): Double {
+        val isExplicitRegional = modelId == MODEL_METEOFRANCE ||
+            modelId == MODEL_GEM ||
+            modelId == MODEL_JMA ||
+            modelId == MODEL_METNO ||
+            modelId == MODEL_BOM ||
+            modelId == MODEL_KNMI ||
+            modelId == MODEL_ITALIA_METEO
         return when {
-            leadHours <= 0 -> when (modelId) {
-                MODEL_BEST_MATCH -> 0.28
-                MODEL_ECMWF_IFS -> 0.24
-                MODEL_UKMO -> 0.20
-                MODEL_ECMWF_AIFS -> 0.14
-                MODEL_ICON -> 0.10
-                MODEL_GFS -> 0.04
+            leadHours <= 0 -> when {
+                modelId == MODEL_BEST_MATCH -> 0.28
+                isExplicitRegional -> 0.26
+                modelId == MODEL_ECMWF_IFS -> 0.24
+                modelId == MODEL_UKMO -> 0.20
+                modelId == MODEL_ECMWF_AIFS -> 0.14
+                modelId == MODEL_ICON -> 0.10
+                modelId == MODEL_GFS -> 0.04
                 else -> 0.15
             }
-            leadHours <= 24 -> when (modelId) {
-                MODEL_BEST_MATCH -> 0.24
-                MODEL_ECMWF_IFS -> 0.20
-                MODEL_UKMO -> 0.16
-                MODEL_ECMWF_AIFS -> 0.14
-                MODEL_ICON -> 0.11
-                MODEL_GFS -> 0.07
+            leadHours <= 24 -> when {
+                modelId == MODEL_BEST_MATCH -> 0.24
+                isExplicitRegional -> 0.24
+                modelId == MODEL_ECMWF_IFS -> 0.20
+                modelId == MODEL_UKMO -> 0.16
+                modelId == MODEL_ECMWF_AIFS -> 0.14
+                modelId == MODEL_ICON -> 0.11
+                modelId == MODEL_GFS -> 0.07
                 else -> 0.12
             }
-            leadHours <= 48 -> when (modelId) {
-                MODEL_ECMWF_IFS -> 0.24
-                MODEL_ECMWF_AIFS -> 0.20
-                MODEL_BEST_MATCH -> 0.16
-                MODEL_UKMO -> 0.15
-                MODEL_ICON -> 0.11
-                MODEL_GFS -> 0.07
+            leadHours <= 48 -> when {
+                modelId == MODEL_ECMWF_IFS -> 0.24
+                modelId == MODEL_ECMWF_AIFS -> 0.20
+                modelId == MODEL_BEST_MATCH -> 0.16
+                isExplicitRegional -> 0.16
+                modelId == MODEL_UKMO -> 0.15
+                modelId == MODEL_ICON -> 0.11
+                modelId == MODEL_GFS -> 0.07
                 else -> 0.12
             }
-            else -> when (modelId) {
-                MODEL_ECMWF_IFS -> 0.30
-                MODEL_ECMWF_AIFS -> 0.26
-                MODEL_UKMO -> 0.15
-                MODEL_ICON -> 0.11
-                MODEL_BEST_MATCH -> 0.11
-                MODEL_GFS -> 0.07
+            else -> when {
+                modelId == MODEL_ECMWF_IFS -> 0.30
+                modelId == MODEL_ECMWF_AIFS -> 0.26
+                modelId == MODEL_UKMO -> 0.15
+                modelId == MODEL_ICON -> 0.11
+                modelId == MODEL_BEST_MATCH -> 0.11
+                isExplicitRegional -> 0.09
+                modelId == MODEL_GFS -> 0.07
                 else -> 0.10
             }
         }
@@ -209,44 +278,52 @@ internal object WeatherConsensus {
     }
 
     /**
-     * Skill-weighted, outlier-resistant consensus temperature.
-     * When >= 4 sources are present, any single source deviating > 3.5°C from the median
-     * is dampened by 50% so one biased model cannot pull the consensus off target.
+     * Symmetric two-stage hierarchical consensus temperature:
+     * 1) Normalize active Open-Meteo model weights to sum to 1.0 (with >3.5°C outlier dampening).
+     * 2) Blend Google at its exact [googleWeight] vs (1 - googleWeight) NWP consensus across ALL lead times,
+     *    dampening Google by 50% if Google itself is a >3.5°C outlier vs >= 3 models.
      */
     internal fun blendConsensusTemperature(
         googleTemp: Double?,
         modelTemps: Map<String, Double>,
         leadHours: Int,
-        promotedRegionalModelId: String? = null
+        promotedRegionalModelId: String? = null,
+        coastalDampedModels: Set<String> = emptySet(),
+        adaptiveAdjustments: AdaptiveModelAdjustments? = null
     ): Double? {
-        val entries = mutableListOf<Pair<Double, Double>>() // (value, weight)
-
-        if (leadHours <= 0 && googleTemp != null && modelTemps.isNotEmpty()) {
-            // Normalize all NWP models to share the remaining (1 - googleWeight) cleanly
-            val gW = googleWeight(0)
-            val omWTotal = 1.0 - gW
-            val omConsensus = weightedAverageWithOutlierGuard(
-                modelTemps.entries.map { (id, v) -> v to modelWeight(id, 0, promotedRegionalModelId) }
+        val biasMap = adaptiveAdjustments?.tempBiasC
+        val omConsensus = if (modelTemps.isNotEmpty()) {
+            weightedAverageWithOutlierGuard(
+                modelTemps.entries.map { (id, v) ->
+                    val adjusted = v + (biasMap?.get(id) ?: 0.0)
+                    adjusted to modelWeight(
+                        modelId = id,
+                        leadHours = leadHours,
+                        promotedRegionalModelId = promotedRegionalModelId,
+                        coastalDampedModels = coastalDampedModels,
+                        adaptiveAdjustments = adaptiveAdjustments
+                    )
+                }
             )
-            return if (omConsensus != null) {
-                googleTemp * gW + omConsensus * omWTotal
-            } else {
-                googleTemp
+        } else {
+            null
+        }
+        if (googleTemp == null) return omConsensus
+        if (omConsensus == null) return googleTemp
+
+        var gW = googleWeight(leadHours)
+        if (modelTemps.size >= 3) {
+            val allSorted = (modelTemps.values + googleTemp).sorted()
+            val median = percentile(allSorted, 0.5)
+            if (abs(googleTemp - median) > 3.5) {
+                gW *= 0.5
             }
         }
-
-        if (googleTemp != null) {
-            entries.add(googleTemp to googleWeight(leadHours))
-        }
-        modelTemps.forEach { (id, temp) ->
-            entries.add(temp to modelWeight(id, leadHours, promotedRegionalModelId))
-        }
-        return weightedAverageWithOutlierGuard(entries)
+        return googleTemp * gW + omConsensus * (1.0 - gW)
     }
 
     /**
-     * Calibrated precipitation probability blending (weighted mean across non-null sources).
-     * Never uses maxOf, preventing systematic wet bias and false alarms.
+     * Symmetric two-stage calibrated precipitation probability blending.
      */
     internal fun blendConsensusRainProbability(
         googlePop: Int?,
@@ -254,21 +331,30 @@ internal object WeatherConsensus {
         leadHours: Int,
         promotedRegionalModelId: String? = null
     ): Int? {
-        val entries = mutableListOf<Pair<Double, Double>>()
-        if (googlePop != null) {
-            entries.add(googlePop.coerceIn(0, 100).toDouble() to googleWeight(leadHours))
+        val omPop = if (modelPops.isNotEmpty()) {
+            val entries = modelPops.entries.map { (id, pop) ->
+                pop.coerceIn(0, 100).toDouble() to modelWeight(id, leadHours, promotedRegionalModelId)
+            }
+            val totalW = entries.sumOf { it.second }
+            if (totalW > 0.0) entries.sumOf { it.first * it.second } / totalW else null
+        } else {
+            null
         }
-        modelPops.forEach { (id, pop) ->
-            entries.add(pop.coerceIn(0, 100).toDouble() to modelWeight(id, leadHours, promotedRegionalModelId))
+        val gPop = googlePop?.coerceIn(0, 100)?.toDouble()
+        val blended = when {
+            gPop != null && omPop != null -> {
+                val gW = googleWeight(leadHours)
+                gPop * gW + omPop * (1.0 - gW)
+            }
+            gPop != null -> gPop
+            omPop != null -> omPop
+            else -> return null
         }
-        if (entries.isEmpty()) return null
-        val totalW = entries.sumOf { it.second }.takeIf { it > 0.0 } ?: return null
-        return (entries.sumOf { it.first * it.second } / totalW).roundToInt().coerceIn(0, 100)
+        return blended.roundToInt().coerceIn(0, 100)
     }
 
     /**
-     * Calibrated rainfall accumulation blending (weighted mean with dry-majority noise floor).
-     * Prevents doubling rainfall when two models disagree on shower timing by 1–2 hours.
+     * Symmetric two-stage rainfall accumulation blending with dry-majority noise floor.
      */
     internal fun blendConsensusPrecipMm(
         googlePrecipMm: Double?,
@@ -276,25 +362,161 @@ internal object WeatherConsensus {
         leadHours: Int,
         promotedRegionalModelId: String? = null
     ): Double? {
-        val entries = mutableListOf<Pair<Double, Double>>()
-        if (googlePrecipMm != null) {
-            entries.add(googlePrecipMm.coerceAtLeast(0.0) to googleWeight(leadHours))
+        val omPrecip = if (modelPrecipsMm.isNotEmpty()) {
+            val entries = modelPrecipsMm.entries.map { (id, mm) ->
+                mm.coerceAtLeast(0.0) to modelWeight(id, leadHours, promotedRegionalModelId)
+            }
+            val totalW = entries.sumOf { it.second }
+            if (totalW > 0.0) entries.sumOf { it.first * it.second } / totalW else null
+        } else {
+            null
         }
-        modelPrecipsMm.forEach { (id, mm) ->
-            entries.add(mm.coerceAtLeast(0.0) to modelWeight(id, leadHours, promotedRegionalModelId))
+        val gPrecip = googlePrecipMm?.coerceAtLeast(0.0)
+        val weightedMean = when {
+            gPrecip != null && omPrecip != null -> {
+                val gW = googleWeight(leadHours)
+                gPrecip * gW + omPrecip * (1.0 - gW)
+            }
+            gPrecip != null -> gPrecip
+            omPrecip != null -> omPrecip
+            else -> return null
         }
-        if (entries.isEmpty()) return null
-        val totalW = entries.sumOf { it.second }.takeIf { it > 0.0 } ?: return null
-        val weightedMean = entries.sumOf { it.first * it.second } / totalW
 
-        // Dry-consensus guard: if >= 3 models exist, majority are dry (<= 0.05 mm), and weighted mean < 0.1 mm -> 0.0
-        if (entries.size >= 3) {
-            val dryCount = entries.count { it.first <= 0.05 }
-            if (dryCount * 2 > entries.size && weightedMean < 0.1) {
+        // Dry-consensus guard: if >= 3 sources exist, majority are dry (<= 0.05 mm), and weighted mean < 0.1 mm -> 0.0
+        val totalSources = modelPrecipsMm.size + (if (gPrecip != null) 1 else 0)
+        if (totalSources >= 3) {
+            val dryCount = modelPrecipsMm.values.count { it <= 0.05 } + (if (gPrecip != null && gPrecip <= 0.05) 1 else 0)
+            if (dryCount * 2 > totalSources && weightedMean < 0.1) {
                 return 0.0
             }
         }
         return roundOneDecimal(weightedMean)
+    }
+
+    internal fun blendConsensusWindSpeed(
+        googleWindKmH: Double?,
+        modelWindsKmH: Map<String, Double>,
+        leadHours: Int,
+        promotedRegionalModelId: String? = null
+    ): Double? {
+        val omWind = if (modelWindsKmH.isNotEmpty()) {
+            val entries = modelWindsKmH.entries.map { (id, v) ->
+                v.coerceAtLeast(0.0) to modelWeight(id, leadHours, promotedRegionalModelId)
+            }
+            val totalW = entries.sumOf { it.second }
+            if (totalW > 0.0) entries.sumOf { it.first * it.second } / totalW else null
+        } else {
+            null
+        }
+        val gWind = googleWindKmH?.coerceAtLeast(0.0)
+        return when {
+            gWind != null && omWind != null -> {
+                val gW = googleWeight(leadHours)
+                gWind * gW + omWind * (1.0 - gW)
+            }
+            gWind != null -> gWind
+            else -> omWind
+        }
+    }
+
+    internal fun blendConsensusCloudCover(
+        googleCloud: Int?,
+        modelClouds: Map<String, Int>,
+        leadHours: Int,
+        promotedRegionalModelId: String? = null
+    ): Int? {
+        val omCloud = if (modelClouds.isNotEmpty()) {
+            val entries = modelClouds.entries.map { (id, v) ->
+                v.coerceIn(0, 100).toDouble() to modelWeight(id, leadHours, promotedRegionalModelId)
+            }
+            val totalW = entries.sumOf { it.second }
+            if (totalW > 0.0) entries.sumOf { it.first * it.second } / totalW else null
+        } else {
+            null
+        }
+        val gCloud = googleCloud?.coerceIn(0, 100)?.toDouble()
+        val blended = when {
+            gCloud != null && omCloud != null -> {
+                val gW = googleWeight(leadHours)
+                gCloud * gW + omCloud * (1.0 - gW)
+            }
+            gCloud != null -> gCloud
+            else -> omCloud
+        } ?: return null
+        return blended.roundToInt().coerceIn(0, 100)
+    }
+
+    /**
+     * Converts hourly precipitation probabilities into a correlated 12-hour Period-PoP
+     * so 1-hour Open-Meteo probabilities compare apples-to-apples with Google's 12h period PoP.
+     */
+    internal fun aggregateHourlyPopToPeriodPop(hourlyPops: List<Int>, alpha: Double = 0.40): Int {
+        if (hourlyPops.isEmpty()) return 0
+        val maxPop = hourlyPops.max().coerceIn(0, 100)
+        val dryProb = hourlyPops.fold(1.0) { acc, p ->
+            acc * (1.0 - p.coerceIn(0, 100) / 100.0).pow(alpha)
+        }
+        return ((1.0 - dryProb) * 100.0).roundToInt().coerceIn(maxPop, 100)
+    }
+
+    /**
+     * Computes instantaneous per-model observation residuals (obs - model, clamped to ±4°C)
+     * unless a frontal jump in pressure (>= 3 hPa / 3h) or wind direction (>= 60°) is active.
+     */
+    internal fun computeModelObservationResiduals(
+        observedTempC: Double?,
+        modelCurrentTemps: Map<String, Double>,
+        pressureJump3hHpa: Double? = null,
+        windShiftDeg: Int? = null
+    ): Map<String, Double> {
+        if (observedTempC == null || modelCurrentTemps.isEmpty()) return emptyMap()
+        if (pressureJump3hHpa != null && abs(pressureJump3hHpa) >= 3.0) return emptyMap()
+        if (windShiftDeg != null && abs(windShiftDeg) >= 60) return emptyMap()
+        return modelCurrentTemps.mapValues { (_, modelTemp) ->
+            (observedTempC - modelTemp).coerceIn(-4.0, 4.0)
+        }
+    }
+
+    /**
+     * Applies an exponentially decaying microclimate/UHI bias anchor over forecast hours 1..12.
+     */
+    internal fun applyDecayingResidualAnchor(
+        modelTemps: Map<String, Double>,
+        residuals: Map<String, Double>,
+        leadHours: Int,
+        tauHours: Double = 5.0
+    ): Map<String, Double> {
+        if (leadHours !in 1..12 || residuals.isEmpty() || modelTemps.isEmpty()) return modelTemps
+        val decay = exp(-leadHours.toDouble() / tauHours)
+        return modelTemps.mapValues { (modelId, temp) ->
+            val bias = residuals[modelId] ?: 0.0
+            temp + bias * decay
+        }
+    }
+
+    /**
+     * Stability-aware lapse-rate temperature adjustment when user orthometric MSL altitude
+     * differs from the NWP model's DEM elevation by >= 80 meters.
+     */
+    internal fun computeElevationTempAdjustmentC(
+        userMslMeters: Double?,
+        modelDemMeters: Double?,
+        relativeHumidityPercent: Int? = null,
+        precipitationMm: Double = 0.0,
+        windSpeedKmH: Double? = null,
+        isDaytime: Boolean = true,
+        cloudCoverPercent: Int? = null
+    ): Double {
+        if (userMslMeters == null || modelDemMeters == null) return 0.0
+        if (!userMslMeters.isFinite() || !modelDemMeters.isFinite()) return 0.0
+        val deltaMeters = userMslMeters - modelDemMeters
+        if (abs(deltaMeters) < 80.0) return 0.0
+        val lapseRatePerKm = when {
+            (relativeHumidityPercent ?: 0) >= 85 || precipitationMm >= 0.2 -> 5.0
+            !isDaytime && (windSpeedKmH ?: 0.0) < 10.0 && (cloudCoverPercent ?: 50) < 40 -> 2.0
+            else -> 6.5
+        }
+        return (-(deltaMeters / 1000.0) * lapseRatePerKm).coerceIn(-12.0, 12.0)
     }
 
     /**
@@ -474,7 +696,7 @@ internal object WeatherConsensus {
         elevationMeters: Double,
         tempC: Double
     ): Int {
-        if (elevationMeters <= 1.0) return surfacePressureHpa.roundToInt()
+        if (abs(elevationMeters) <= 1.0) return surfacePressureHpa.roundToInt()
         val factor = 1.0 - (0.0065 * elevationMeters) / (tempC + 0.0065 * elevationMeters + 273.15)
         if (factor <= 0.1) return surfacePressureHpa.roundToInt()
         return (surfacePressureHpa * factor.pow(-5.257)).roundToInt()
@@ -583,9 +805,31 @@ internal object WeatherConsensus {
      */
     internal fun hasNative15MinNowcast(latitude: Double, longitude: Double): Boolean {
         if (latitude == 0.0 && longitude == 0.0) return false
-        val centralEurope = latitude in 43.0..58.0 && longitude in 0.0..20.0
-        val northAmerica = latitude in 22.0..54.0 && longitude in -135.0..-60.0
-        return centralEurope || northAmerica
+        val europe = latitude in 35.0..60.0 && longitude in -11.0..25.0
+        val northAmerica = (latitude in 22.0..54.0 && longitude in -135.0..-60.0) ||
+            (latitude in 42.0..60.0 && longitude in -140.0..-52.0)
+        val japan = latitude in 24.0..46.0 && longitude in 122.0..146.0
+        return europe || northAmerica || japan
+    }
+
+    private fun detectCoastalDampedModels(
+        activeModels: List<String>,
+        tempArrays: Map<String, List<Double?>>,
+        totalTimes: Int
+    ): Set<String> {
+        val windowLimit = minOf(24, totalTimes)
+        if (windowLimit < 12) return emptySet()
+        val dtrByModel = LinkedHashMap<String, Double>()
+        for (model in activeModels) {
+            val vals = (0 until windowLimit).mapNotNull { idx -> tempArrays[model]?.getOrNull(idx) }
+            if (vals.size >= 12) {
+                dtrByModel[model] = vals.max() - vals.min()
+            }
+        }
+        if (dtrByModel.size < 3) return emptySet()
+        val medianDtr = percentile(dtrByModel.values.sorted(), 0.5)
+        if (medianDtr < 4.0) return emptySet()
+        return dtrByModel.filterValues { it < 0.45 * medianDtr }.keys
     }
 
     private fun weightedAverageWithOutlierGuard(entries: List<Pair<Double, Double>>): Double? {

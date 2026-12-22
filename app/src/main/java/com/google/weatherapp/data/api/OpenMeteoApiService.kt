@@ -14,22 +14,23 @@ interface OpenMeteoForecastService {
         @Query("hourly") hourly: String = "temperature_2m,apparent_temperature,dew_point_2m,precipitation_probability,precipitation,weather_code,wind_speed_10m,wind_direction_10m,wind_gusts_10m,uv_index,relative_humidity_2m,visibility,is_day,cloud_cover,cape",
         @Query("daily") daily: String = "weather_code,temperature_2m_max,temperature_2m_min,apparent_temperature_max,apparent_temperature_min,sunrise,sunset,uv_index_max,precipitation_sum,precipitation_probability_max,wind_speed_10m_max,wind_gusts_10m_max,wind_direction_10m_dominant",
         @Query("minutely_15") minutely15: String? = "precipitation,precipitation_probability,weather_code",
-        @Query("forecast_minutely_15") forecastMinutely15: Int? = 96,
+        @Query("forecast_minutely_15") forecastMinutely15: Int? = 16,
         @Query("elevation") elevation: Double? = null,
         @Query("models") models: String? = null,
         @Query("timezone") timezone: String = "auto",
-        @Query("forecast_days") forecastDays: Int = 10
+        @Query("forecast_days") forecastDays: Int = 10,
+        @Query("cell_selection") cellSelection: String = "land"
     ): OpenMeteoForecastResponse
 
     @GET("v1/forecast")
     suspend fun getMultiModelConsensus(
         @Query("latitude") latitude: Double,
         @Query("longitude") longitude: Double,
-        @Query("hourly") hourly: String = "temperature_2m,precipitation,precipitation_probability",
-        @Query("daily") daily: String = "temperature_2m_max,temperature_2m_min,precipitation_sum,precipitation_probability_max",
+        @Query("hourly") hourly: String = "temperature_2m,precipitation,precipitation_probability,wind_speed_10m,wind_gusts_10m,cloud_cover",
         @Query("models") models: String = "best_match,ecmwf_ifs,ecmwf_aifs025_single,ukmo_seamless,icon_seamless,gfs_seamless",
         @Query("timezone") timezone: String = "auto",
-        @Query("forecast_days") forecastDays: Int = 10
+        @Query("forecast_days") forecastDays: Int = 10,
+        @Query("cell_selection") cellSelection: String = "land"
     ): JsonObject
 }
 

@@ -26,14 +26,6 @@ object OfflineForecastProjector {
 
     const val FRESH_LIVE_THRESHOLD_MS = 45 * 60 * 1000L
 
-    private fun matchesDateText(rawDateText: String, month: Int, day: Int): Boolean {
-        val parts = rawDateText.trim().split("/")
-        if (parts.size != 2) return false
-        val m = parts[0].toIntOrNull() ?: return false
-        val d = parts[1].toIntOrNull() ?: return false
-        return m == month && d == day
-    }
-
     fun canProjectForDate(
         data: WeatherDashboardData?,
         nowEpochMs: Long = System.currentTimeMillis()
@@ -41,7 +33,9 @@ object OfflineForecastProjector {
         if (data == null || data.dailyList.isEmpty()) return false
         val zoneId = WeatherMapper.resolveZoneId(data.timezone)
         val today = Instant.ofEpochMilli(nowEpochMs).atZone(zoneId).toLocalDate()
-        return data.dailyList.any { matchesDateText(it.dateText, today.monthValue, today.dayOfMonth) }
+        return data.dailyList.any {
+            WeatherMapper.matchesDailyItemDate(it, today, data.hero.lastUpdatedEpochMs, zoneId)
+        }
     }
 
     fun projectForOfflineUse(
@@ -54,7 +48,7 @@ object OfflineForecastProjector {
         val todayLocalDate = nowZoned.toLocalDate()
 
         val todayIdx = data.dailyList.indexOfFirst {
-            matchesDateText(it.dateText, todayLocalDate.monthValue, todayLocalDate.dayOfMonth)
+            WeatherMapper.matchesDailyItemDate(it, todayLocalDate, data.hero.lastUpdatedEpochMs, zoneId)
         }
         if (todayIdx < 0) return null
 
@@ -95,9 +89,10 @@ object OfflineForecastProjector {
         val sunriseStr = today.sunriseTime?.takeIf { it.isNotBlank() } ?: data.telemetry.sunriseTime
         val sunsetStr = today.sunsetTime?.takeIf { it.isNotBlank() } ?: data.telemetry.sunsetTime
         val isDaytime = currentHourItem?.isDaytime ?: inferIsDaytime(nowZoned, sunriseStr, sunsetStr)
+        val sunriseHour = parseClockTime(sunriseStr)?.let { it.hour + it.minute / 60.0 } ?: 6.0
 
         val projectedTemp = currentHourItem?.tempDegrees
-            ?: estimateTemperatureForHour(today.minTemp, today.maxTemp, currentHour)
+            ?: estimateTemperatureForHour(today.minTemp, today.maxTemp, currentHour, sunriseHour)
         val projectedCondition = currentHourItem?.conditionText?.takeIf { it.isNotBlank() }
             ?: if (isDaytime) today.dayConditionText.ifBlank { today.conditionText }
             else today.nightConditionText.ifBlank { today.conditionText }
@@ -339,31 +334,59 @@ object OfflineForecastProjector {
     private fun maxOfSeverity(a: SeverityRiskLevel, b: SeverityRiskLevel): SeverityRiskLevel =
         if (a.ordinal >= b.ordinal) a else b
 
-    private fun estimateTemperatureForHour(minTemp: Int, maxTemp: Int, hour: Int): Int {
-        // Smooth diurnal curve: coolest near 05:00, warmest near 15:00
-        val phase = kotlin.math.cos(((hour - 15) / 12.0) * Math.PI)
-        val fraction = ((phase + 1.0) / 2.0).coerceIn(0.0, 1.0)
+    internal fun estimateTemperatureForHour(
+        minTemp: Int,
+        maxTemp: Int,
+        hour: Int,
+        sunriseHour: Double = 6.0
+    ): Int {
+        // Asymmetric sunrise-anchored diurnal curve:
+        // minimum ~30m after sunrise, afternoon peak ~9h later, slower nocturnal cooling.
+        val tMin = (sunriseHour + 0.5).coerceIn(4.0, 9.0)
+        val tMax = (tMin + 9.0).coerceIn(13.5, 16.5)
+        val h = hour.mod(24).toDouble()
+        val fraction = if (h in tMin..tMax) {
+            0.5 - 0.5 * kotlin.math.cos(Math.PI * (h - tMin) / (tMax - tMin))
+        } else {
+            val elapsed = if (h > tMax) h - tMax else (24.0 - tMax) + h
+            val coolingSpan = 24.0 - (tMax - tMin)
+            0.5 + 0.5 * kotlin.math.cos(Math.PI * (elapsed / coolingSpan))
+        }.coerceIn(0.0, 1.0)
         return (minTemp + (maxTemp - minTemp) * fraction).roundToInt()
     }
 
-    private fun inferIsDaytime(nowZoned: ZonedDateTime, sunrise: String, sunset: String): Boolean {
+    internal fun inferIsDaytime(nowZoned: ZonedDateTime, sunrise: String, sunset: String): Boolean {
         val rise = parseClockTime(sunrise)
         val set = parseClockTime(sunset)
         val localTime = nowZoned.toLocalTime()
-        if (rise != null && set != null && rise.isBefore(set)) {
-            return !localTime.isBefore(rise) && localTime.isBefore(set)
+        if (rise != null && set != null && rise != set) {
+            return if (rise.isBefore(set)) {
+                !localTime.isBefore(rise) && localTime.isBefore(set)
+            } else {
+                // Midnight-wrapping high-latitude summer: day spans [rise..24:00) U [00:00..set)
+                !localTime.isBefore(rise) || localTime.isBefore(set)
+            }
         }
         return nowZoned.hour in 6..18
     }
 
-    private fun computeSunProgress(now: LocalTime, sunrise: String, sunset: String): Float {
+    internal fun computeSunProgress(now: LocalTime, sunrise: String, sunset: String): Float {
         val rise = parseClockTime(sunrise) ?: return if (now.hour in 6..18) ((now.hour - 6) / 12f).coerceIn(0f, 1f) else 0f
         val set = parseClockTime(sunset) ?: return 0.5f
         val riseMin = rise.hour * 60 + rise.minute
         val setMin = set.hour * 60 + set.minute
-        if (setMin <= riseMin) return 0.5f
+        if (riseMin == setMin) return 0.5f
         val nowMin = now.hour * 60 + now.minute
-        return ((nowMin - riseMin).toFloat() / (setMin - riseMin).toFloat()).coerceIn(0f, 1f)
+        val dayLength = if (setMin > riseMin) setMin - riseMin else (1440 - riseMin) + setMin
+        val isDay = if (setMin > riseMin) nowMin in riseMin until setMin else (nowMin >= riseMin || nowMin < setMin)
+        return if (isDay) {
+            val elapsed = if (nowMin >= riseMin) nowMin - riseMin else (1440 - riseMin) + nowMin
+            (elapsed.toFloat() / dayLength.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f)
+        } else {
+            val nightLength = (1440 - dayLength).coerceAtLeast(1)
+            val elapsed = if (nowMin >= setMin) nowMin - setMin else (1440 - setMin) + nowMin
+            (elapsed.toFloat() / nightLength.toFloat()).coerceIn(0f, 1f)
+        }
     }
 
     private fun parseClockTime(raw: String): LocalTime? {

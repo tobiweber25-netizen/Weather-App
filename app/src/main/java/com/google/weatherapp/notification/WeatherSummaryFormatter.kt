@@ -96,9 +96,11 @@ object WeatherSummaryFormatter {
     fun generateTomorrowSummary(
         today: DailyItem,
         tomorrow: DailyItem,
-        locationName: String? = null
+        locationName: String? = null,
+        tomorrowHours: List<HourlyItem> = tomorrow.hourlyList
     ): TomorrowWeatherSummary {
         val tempDiff = tomorrow.maxTemp - today.maxTemp
+        val lowDiff = tomorrow.minTemp - today.minTemp
 
         val tempComparison = when {
             tempDiff >= 2 -> "About ${tempDiff}° warmer tomorrow"
@@ -124,6 +126,12 @@ object WeatherSummaryFormatter {
             "Tomorrow's weather"
         }
 
+        val tomorrowPrecipRun = if (tomorrow.rainProbability >= 40 && tomorrowHours.isNotEmpty()) {
+            findStrongestRainRun(tomorrowHours)
+        } else {
+            null
+        }
+
         val expandedDetails = buildString {
             append(conciseText)
             append("\nHigh: ")
@@ -140,6 +148,25 @@ object WeatherSummaryFormatter {
                 append(" • $precipTerm: ")
                 append(tomorrow.rainProbability)
                 append("%")
+                if (tomorrowPrecipRun != null) {
+                    val startHour = parseHourOfDay(tomorrowPrecipRun.first().hourLabel)?.rem(24)
+                    val periodLabel = when (startHour) {
+                        in 0..4 -> "early morning"
+                        in 5..11 -> "morning"
+                        in 12..16 -> "afternoon"
+                        in 17..23 -> "evening"
+                        else -> null
+                    }
+                    if (periodLabel != null) {
+                        append(" ($periodLabel")
+                        if (tomorrowPrecipRun.size >= 2) {
+                            append(", ${formatClockLabel(tomorrowPrecipRun.first().hourLabel)}–${formatClockLabel(tomorrowPrecipRun.last().hourLabel)}")
+                        } else {
+                            append(", around ${formatClockLabel(tomorrowPrecipRun.first().hourLabel)}")
+                        }
+                        append(")")
+                    }
+                }
             }
             if (tomorrow.dayWindSpeedKmH > 0) {
                 append(" • Wind: ")
@@ -152,6 +179,11 @@ object WeatherSummaryFormatter {
                 append(" (")
                 append(tomorrow.uvCategory)
                 append(")")
+            }
+            if (tomorrow.minTemp <= 0) {
+                append("\nOvernight frost risk: Low drops to ${tomorrow.minTemp}°C.")
+            } else if (lowDiff <= -6) {
+                append("\nColder overnight: Low drops ${abs(lowDiff)}°C to ${tomorrow.minTemp}°C.")
             }
             if (tempDiff <= -7) {
                 append("\nSharp cold front: Tomorrow's high drops by ${abs(tempDiff)}°C compared to today. Prepare warmer layers.")
@@ -187,25 +219,28 @@ object WeatherSummaryFormatter {
             upcomingHours
         }
 
-        // Only call out hourly precip when probability or volume is meaningful (avoid false alarms on 0.2mm trace at 20% PoP)
-        val firstRainIdx = futureHours.indexOfFirst { isMeaningfulRainHour(it) }
+        val bestRainRun = findStrongestRainRun(futureHours)
         val rawTodayCond = today.dayConditionText.ifBlank { today.conditionText }
-        val conciseText = if (firstRainIdx >= 0) {
-            val rainRun = futureHours.drop(firstRainIdx).takeWhile { isMeaningfulRainHour(it) }
-            val firstRainHour = rainRun.first()
-            val lastRainHour = rainRun.last()
-            val runPrecipWord = resolveRunPrecipNoun(rainRun, today.precipitationType, rawTodayCond)
+        val feelsLikeClause = if (today.feelsLikeMaxTemp != null && abs(today.feelsLikeMaxTemp - today.maxTemp) >= 3) {
+            " (feels like ${today.feelsLikeMaxTemp}°)"
+        } else {
+            ""
+        }
+        val conciseText = if (bestRainRun != null) {
+            val firstRainHour = bestRainRun.first()
+            val lastRainHour = bestRainRun.last()
+            val runPrecipWord = resolveRunPrecipNoun(bestRainRun, today.precipitationType, rawTodayCond)
             when {
                 firstRainHour.hourLabel.trim().equals("Now", ignoreCase = true) ->
-                    "High of ${today.maxTemp}° with $runPrecipWord right now."
-                rainRun.size >= 2 && !lastRainHour.hourLabel.trim().equals("Now", ignoreCase = true) -> {
+                    "High of ${today.maxTemp}°$feelsLikeClause with $runPrecipWord right now."
+                bestRainRun.size >= 2 && !lastRainHour.hourLabel.trim().equals("Now", ignoreCase = true) -> {
                     val startText = formatClockLabel(firstRainHour.hourLabel)
                     val endText = formatClockLabel(lastRainHour.hourLabel)
-                    "High of ${today.maxTemp}° with $runPrecipWord likely from $startText to $endText."
+                    "High of ${today.maxTemp}°$feelsLikeClause with $runPrecipWord likely from $startText to $endText."
                 }
                 else -> {
                     val timingPhrase = formatHourLabelForProse(firstRainHour.hourLabel)
-                    "High of ${today.maxTemp}° with $runPrecipWord likely $timingPhrase."
+                    "High of ${today.maxTemp}°$feelsLikeClause with $runPrecipWord likely $timingPhrase."
                 }
             }
         } else {
@@ -215,14 +250,16 @@ object WeatherSummaryFormatter {
                 precipType = today.precipitationType,
                 maxTempC = today.maxTemp
             )
-            "High of ${today.maxTemp}° today with $cond."
+            "High of ${today.maxTemp}°$feelsLikeClause today with $cond."
         }
 
         val expandedDetails = buildString {
             append(conciseText)
             append("\nHigh: ")
             append(today.maxTemp)
-            append("° • Low: ")
+            append("°")
+            append(feelsLikeClause)
+            append(" • Low: ")
             append(today.minTemp)
             append("°")
             if (today.rainProbability > 0) {
@@ -326,6 +363,8 @@ object WeatherSummaryFormatter {
         val leadSentence = when {
             !nowcast.isHighRes15Min ->
                 nowcast.summaryText.trim().removeSuffix(".") + "."
+            onset != null && onset <= 5 ->
+                "$intensityLabel starting right now$rateClause."
             onset != null ->
                 "$intensityLabel starting in ~$onset min$rateClause."
             else ->
@@ -449,27 +488,20 @@ object WeatherSummaryFormatter {
         val isExtremeHeat = effectiveMax >= 35 || effectiveFeelsLike >= 40
         val isTropicalNight = today.minTemp >= 20
 
-        val baseTitle = when {
-            isExtremeHeat -> "Extreme Heat"
-            else -> "Tropical Night"
-        }
+        val baseTitle = "Extreme Heat"
         val title = if (!locationName.isNullOrBlank()) "$baseTitle • $locationName" else baseTitle
 
-        val conciseText = when {
-            isExtremeHeat && isTropicalNight ->
-                "Dangerous high of ${effectiveMax}°C (feels like ${effectiveFeelsLike}°C) with low staying at ${today.minTemp}°C."
-            isExtremeHeat ->
-                "Dangerous high of ${effectiveMax}°C (feels like ${effectiveFeelsLike}°C). Stay hydrated."
-            else ->
-                "Tropical night ahead: Temperature will stay at or above ${today.minTemp}°C tonight."
+        val conciseText = if (isTropicalNight) {
+            "Dangerous high of ${effectiveMax}°C (feels like ${effectiveFeelsLike}°C) with low staying at ${today.minTemp}°C."
+        } else {
+            "Dangerous high of ${effectiveMax}°C (feels like ${effectiveFeelsLike}°C). Stay hydrated."
         }
 
         val expandedDetails = buildString {
             append("High: ${effectiveMax}°C • Feels like: ${effectiveFeelsLike}°C • Low: ${today.minTemp}°C.\n")
-            if (isExtremeHeat) {
-                append("Extreme heat stress risk. Drink plenty of water and avoid strenuous outdoor exercise during afternoon hours.")
-            } else {
-                append("Overnight heat retention. Keep indoor spaces ventilated or cooled.")
+            append("Extreme heat stress risk. Drink plenty of water and avoid strenuous outdoor exercise during afternoon hours.")
+            if (isTropicalNight) {
+                append(" Overnight heat stays elevated above ${today.minTemp}°C; keep indoor spaces ventilated or cooled.")
             }
         }
 
@@ -551,13 +583,20 @@ object WeatherSummaryFormatter {
     ): AqiAlertSummary {
         val aqi = telemetry.aqiValue
         val pm25 = telemetry.pm25
-        val isUnhealthy = aqi > 150 || pm25 > 55.4
+        val isEuropeanScale = telemetry.aqiScaleLabel.contains("EU", ignoreCase = true) ||
+            telemetry.aqiScaleLabel.contains("European", ignoreCase = true)
+        val isUnhealthy = if (isEuropeanScale) {
+            aqi >= 60 || pm25 > 55.4
+        } else {
+            aqi > 150 || pm25 > 55.4
+        }
 
         val baseTitle = if (isUnhealthy) "Poor Air Quality" else "Air Quality Alert"
         val title = if (!locationName.isNullOrBlank()) "$baseTitle • $locationName" else baseTitle
 
+        val scaleLabel = telemetry.aqiScaleLabel.ifBlank { "AQI" }
         val conciseText = "Air quality index is $aqi (${telemetry.aqiCategory}) with PM2.5 at ${pm25} µg/m³."
-        val expandedDetails = "AQI: $aqi (${telemetry.aqiCategory}) • PM2.5: ${pm25} µg/m³.\nSensitive individuals and outdoor runners should reduce strenuous outdoor exertion and keep windows closed."
+        val expandedDetails = "$scaleLabel: $aqi (${telemetry.aqiCategory}) • PM2.5: ${pm25} µg/m³.\nSensitive individuals and outdoor runners should reduce strenuous outdoor exertion and keep windows closed."
 
         return AqiAlertSummary(
             title = title,
@@ -658,6 +697,46 @@ object WeatherSummaryFormatter {
             expandedDetails = expandedDetails,
             dropDegrees = drop
         )
+    }
+
+    internal fun findStrongestRainRun(hours: List<HourlyItem>): List<HourlyItem>? {
+        if (hours.isEmpty()) return null
+        val runs = mutableListOf<List<HourlyItem>>()
+        var idx = 0
+        while (idx < hours.size) {
+            if (isMeaningfulRainHour(hours[idx])) {
+                val run = hours.drop(idx).takeWhile { isMeaningfulRainHour(it) }
+                runs.add(run)
+                idx += run.size
+            } else {
+                idx++
+            }
+        }
+        if (runs.isEmpty()) return null
+        if (runs.size == 1) return runs.first()
+
+        fun isStormRun(run: List<HourlyItem>): Boolean = run.any {
+            it.thunderstormProbability >= 40 ||
+                it.conditionText.contains("thunder", ignoreCase = true) ||
+                it.conditionText.contains("storm", ignoreCase = true)
+        }
+
+        fun scoreRun(run: List<HourlyItem>): Double {
+            val stormBonus = if (isStormRun(run)) 1000.0 else 0.0
+            val peakIntensity = run.maxOf { it.precipitationMm * 10.0 + it.rainProbability }
+            val volumeBonus = run.sumOf { it.precipitationMm * 2.0 }
+            return stormBonus + peakIntensity + volumeBonus
+        }
+
+        val firstRun = runs.first()
+        val bestRun = runs.maxByOrNull { scoreRun(it) } ?: firstRun
+        if (firstRun.first().hourLabel.trim().equals("Now", ignoreCase = true)) {
+            val currentMaxMm = firstRun.maxOf { it.precipitationMm }
+            val bestMaxMm = bestRun.maxOf { it.precipitationMm }
+            val keepCurrentNow = !isStormRun(bestRun) && !(bestMaxMm >= 3.0 && bestMaxMm >= currentMaxMm * 2.0)
+            if (keepCurrentNow) return firstRun
+        }
+        return bestRun
     }
 
     internal fun isMeaningfulRainHour(item: HourlyItem): Boolean {

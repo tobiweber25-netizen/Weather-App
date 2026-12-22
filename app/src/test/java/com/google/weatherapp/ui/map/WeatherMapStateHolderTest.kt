@@ -445,4 +445,58 @@ class WeatherMapStateHolderTest {
             pastHours = pastHours
         )
     }
+
+    @Test
+    fun radarLoopToggleAndTappedHourlySeries_populateFromCachedGridWithZeroExtraCalls() {
+        val now = Instant.parse("2026-11-23T12:20:00Z")
+        val lat = -33.9249
+        val lon = 18.4241
+        val viewport = WeatherMapGridClient.estimateInitialViewport(lat, lon)
+        val canonicalBounds = WeatherMapGridClient.computePaddedFetchBounds(viewport)
+        val grid = buildMultiHourGrid(
+            bounds = canonicalBounds,
+            startHourUtc = Instant.parse("2026-11-23T10:00:00Z"),
+            hours = 50,
+            fetchEpochMs = now.toEpochMilli(),
+            pastHours = 2
+        ) { hourIdx ->
+            HourValues(speed = 15f, dir = 180f, temp = 18f + (hourIdx % 8), precip = if (hourIdx % 5 == 0) 1.5f else 0f, cape = 100f, wmo = 1)
+        }
+        val client = WeatherMapGridClient(clockMs = { now.toEpochMilli() }).apply { putCachedGrid(grid) }
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val controller = WeatherMapStateHolder(
+            scope = scope,
+            initialLayer = WeatherMapLayer.STORMS,
+            initialLatitude = lat,
+            initialLongitude = lon,
+            initialPlaceName = "Cape Town",
+            initialZoneId = ZoneOffset.UTC,
+            gridClient = client,
+            clock = { now }
+        )
+
+        try {
+            // Enable 15m EUMETSAT loop and scrub back 15 minutes
+            controller.toggleRadarLoop()
+            val loopState = controller.uiState.value
+            assertTrue(loopState.radarLoopEnabled)
+            assertEquals(WeatherTileSourceResolver.EUMETSAT_LOOP_MINUTE_OFFSETS.size, loopState.radarLoopStepCount)
+            controller.setRadarLoopIndex(loopState.radarLoopStepCount - 2)
+            assertTrue(controller.uiState.value.radarLoopTimeLabel!!.contains("-15m"))
+
+            // Switching to Wind exits radar loop automatically
+            controller.selectLayer(WeatherMapLayer.WIND)
+            assertFalse(controller.uiState.value.radarLoopEnabled)
+
+            // Tapping map populates 48h sparkline temp & precip arrays directly from cached grid
+            controller.onMapTapped(lat, lon)
+            val tappedState = controller.uiState.value
+            assertEquals(48, tappedState.tappedHourlyTemps.size)
+            assertEquals(48, tappedState.tappedHourlyPrecip.size)
+            assertNotNull(tappedState.tappedReading)
+        } finally {
+            controller.dispose()
+            scope.cancel()
+        }
+    }
 }

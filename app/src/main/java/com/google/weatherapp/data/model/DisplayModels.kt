@@ -1,5 +1,7 @@
 package com.google.weatherapp.data.model
 
+import androidx.compose.runtime.Immutable
+
 enum class SkyThemeType {
     CLEAR_DAY,
     CLEAR_NIGHT,
@@ -27,6 +29,7 @@ enum class WeatherEffectType {
     OFF
 }
 
+@Immutable
 data class SavedLocation(
     val name: String,
     val adminArea: String = "",
@@ -45,6 +48,7 @@ data class SavedLocation(
             .joinToString(", ")
 }
 
+@Immutable
 data class HeroWeather(
     val tempDegrees: Int,
     val feelsLikeDegrees: Int,
@@ -66,6 +70,7 @@ data class HeroWeather(
     val modelCount: Int = 1
 )
 
+@Immutable
 data class OfficialWeatherAlert(
     val title: String,
     val severity: SeverityRiskLevel,
@@ -79,6 +84,7 @@ data class OfficialWeatherAlert(
     val expiresEpochMs: Long? = null
 )
 
+@Immutable
 data class LiveSatelliteStormObservation(
     val lightningNearby: Boolean = false,
     val nearestLightningKm: Int? = null,
@@ -125,6 +131,7 @@ data class LiveSatelliteStormObservation(
     }
 }
 
+@Immutable
 data class SevereAlertInfo(
     val riskLevel: SeverityRiskLevel,
     val thunderstormProbability: Int,
@@ -138,6 +145,7 @@ data class SevereAlertInfo(
     val liveSatellite: LiveSatelliteStormObservation? = null
 )
 
+@Immutable
 data class HourlyItem(
     val hourLabel: String,
     val tempDegrees: Int,
@@ -153,6 +161,7 @@ data class HourlyItem(
     val thunderstormProbability: Int = 0
 )
 
+@Immutable
 data class DailyItem(
     val dayLabel: String,
     val dateText: String,
@@ -190,11 +199,13 @@ data class DailyItem(
     val nightWind: String = "",
     val isHumidityUnavailable: Boolean = false,
     val isCloudCoverUnavailable: Boolean = false,
-    val precipitationType: String? = null
+    val precipitationType: String? = null,
+    val isoDate: String? = null
 ) {
     val hourlyList: List<HourlyItem> get() = hourlyForecast ?: emptyList()
 }
 
+@Immutable
 data class BentoTelemetry(
     val windSpeedKmH: Int,
     val windDirection: String,
@@ -223,6 +234,7 @@ data class BentoTelemetry(
     val daylightStatusOverride: String? = null
 )
 
+@Immutable
 data class MinutelyPrecipInterval(
     val minuteOffset: Int,
     val timeLabel: String,
@@ -231,6 +243,7 @@ data class MinutelyPrecipInterval(
     val weatherCode: Int
 )
 
+@Immutable
 data class PrecipitationNowcast(
     val summaryText: String,
     val isPrecipitationImminent: Boolean,
@@ -244,6 +257,7 @@ data class PrecipitationNowcast(
     val precipitationLabel: String? = null
 )
 
+@Immutable
 data class EnsembleDispersion(
     val modelSpreadDegrees: Double,
     val p10Temp: Int,
@@ -253,6 +267,7 @@ data class EnsembleDispersion(
     val modelAgreementSummary: String
 )
 
+@Immutable
 data class WeatherDashboardData(
     val hero: HeroWeather,
     val alert: SevereAlertInfo,

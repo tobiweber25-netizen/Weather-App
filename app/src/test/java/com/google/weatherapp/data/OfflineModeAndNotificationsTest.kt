@@ -331,6 +331,51 @@ class OfflineModeAndNotificationsTest {
         assertFalse(alertNote.contains("saved offline forecast", ignoreCase = true))
     }
 
+    @Test
+    fun testYearAwareDateMatchingDiurnalCurveAndHighLatitudeMidnightSunProgress() {
+        val zone = ZoneId.of("UTC")
+        val target2026 = LocalDate.of(2026, 11, 20)
+        val sync2025Ms = LocalDate.of(2025, 11, 20).atTime(12, 0).atZone(zone).toInstant().toEpochMilli()
+        val sync2026Ms = target2026.atTime(12, 0).atZone(zone).toInstant().toEpochMilli()
+
+        // A 1-year-old cached DailyItem with the same "11/20" dateText must NEVER match today!
+        val yearOldDashboard = buildNamibia10DayForecast(
+            startDate = LocalDate.of(2025, 11, 20),
+            syncEpochMs = sync2025Ms,
+            zoneId = zone
+        )
+        assertFalse(OfflineForecastProjector.canProjectForDate(yearOldDashboard, nowEpochMs = sync2026Ms))
+        assertNull(OfflineForecastProjector.projectForOfflineUse(yearOldDashboard, nowEpochMs = sync2026Ms))
+        assertNull(
+            WeatherLocalDataSource(FakeContext()).validateFreshForLocalDate(
+                yearOldDashboard,
+                referenceNow = target2026.atTime(12, 0).atZone(zone)
+            )
+        )
+        assertFalse(
+            WeatherNotificationScheduler.isForToday(
+                yearOldDashboard,
+                referenceNow = target2026.atTime(12, 0).atZone(zone)
+            )
+        )
+
+        // Asymmetric sunrise-anchored diurnal curve: trough near 06:30 (hour 6..7), NOT 03:00
+        val tempAt03 = OfflineForecastProjector.estimateTemperatureForHour(10, 26, hour = 3, sunriseHour = 6.0)
+        val tempAt06 = OfflineForecastProjector.estimateTemperatureForHour(10, 26, hour = 6, sunriseHour = 6.0)
+        val tempAt15 = OfflineForecastProjector.estimateTemperatureForHour(10, 26, hour = 15, sunriseHour = 6.0)
+        assertTrue("06:00 ($tempAt06°C) must be cooler than 03:00 ($tempAt03°C) when sunrise is 06:00", tempAt06 < tempAt03)
+        assertTrue("15:00 ($tempAt15°C) must be near daily max", tempAt15 >= 25)
+
+        // Midnight-wrapping high-latitude summer (sunrise 02:30, sunset 00:45 next day)
+        val at0130 = LocalDate.of(2026, 6, 21).atTime(1, 30).atZone(zone) // between sunset 00:45 and sunrise 02:30 -> night
+        val at2330 = LocalDate.of(2026, 6, 21).atTime(23, 30).atZone(zone) // past sunrise 02:30, before sunset 00:45 -> day
+        assertFalse(OfflineForecastProjector.inferIsDaytime(at0130, "02:30", "00:45"))
+        assertTrue(OfflineForecastProjector.inferIsDaytime(at2330, "02:30", "00:45"))
+
+        val dayProgress = OfflineForecastProjector.computeSunProgress(at2330.toLocalTime(), "02:30", "00:45")
+        assertTrue("Expected late-evening midnight-sun progress > 0.85, got $dayProgress", dayProgress > 0.85f)
+    }
+
     private class FakeSharedPreferences : SharedPreferences {
         private val values = mutableMapOf<String, Any>()
         override fun getAll(): MutableMap<String, *> = HashMap(values)

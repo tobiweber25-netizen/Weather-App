@@ -27,14 +27,15 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import com.google.weatherapp.data.model.HourlyItem
 import com.google.weatherapp.theme.*
-import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.drop
+import java.util.Locale
 
 private enum class HourlyDimensionMode(val label: String) {
     TEMP("Temp"),
@@ -50,23 +51,9 @@ fun HourlyForecastStrip(
     onVisibleHourChanged: ((HourlyItem) -> Unit)? = null
 ) {
     var selectedMode by remember { mutableStateOf(HourlyDimensionMode.TEMP) }
+    var inspectedIndex by remember(hourlyItems) { mutableStateOf<Int?>(null) }
 
     val listState = rememberLazyListState()
-    val haptic = LocalHapticFeedback.current
-    val currentItems by rememberUpdatedState(hourlyItems)
-    val currentOnVisibleHourChanged by rememberUpdatedState(onVisibleHourChanged)
-
-    LaunchedEffect(listState) {
-        snapshotFlow { listState.firstVisibleItemIndex }
-            .distinctUntilChanged()
-            .drop(1)
-            .collect { index ->
-                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                if (index in currentItems.indices) {
-                    currentOnVisibleHourChanged?.invoke(currentItems[index])
-                }
-            }
-    }
 
     val metricValues = remember(hourlyItems, selectedMode) {
         hourlyItems.map { item ->
@@ -78,8 +65,23 @@ fun HourlyForecastStrip(
             }
         }
     }
-    val minMetric = metricValues.minOrNull() ?: 0f
-    val maxMetric = metricValues.maxOrNull() ?: 1f
+    val (minMetric, maxMetric) = remember(metricValues, selectedMode) {
+        val rawMin = metricValues.minOrNull() ?: 0f
+        val rawMax = metricValues.maxOrNull() ?: 1f
+        when (selectedMode) {
+            HourlyDimensionMode.TEMP -> {
+                if (rawMax - rawMin < 8f) {
+                    val mid = (rawMin + rawMax) * 0.5f
+                    (mid - 4f) to (mid + 4f)
+                } else {
+                    rawMin to rawMax
+                }
+            }
+            HourlyDimensionMode.PRECIP -> 0f to 100f
+            HourlyDimensionMode.WIND -> 0f to maxOf(30f, rawMax)
+            HourlyDimensionMode.UV -> 0f to maxOf(8f, rawMax)
+        }
+    }
 
     val curveAccentColor by animateColorAsState(
         targetValue = when (selectedMode) {
@@ -142,7 +144,9 @@ fun HourlyForecastStrip(
                 HourlyDimensionMode.entries.forEach { mode ->
                     val isSelected = mode == selectedMode
                     Box(
+                        contentAlignment = Alignment.Center,
                         modifier = Modifier
+                            .heightIn(min = IconSizeTokens.Large)
                             .clip(RoundedCornerShape(CornerTokens.Pill))
                             .background(if (isSelected) GlassPillHighlight else Transparent)
                             .border(
@@ -150,7 +154,8 @@ fun HourlyForecastStrip(
                                 color = if (isSelected) GlassRimSpecularTop else Transparent,
                                 shape = RoundedCornerShape(CornerTokens.Pill)
                             )
-                            .clickable { selectedMode = mode }
+                            .semantics { selected = isSelected }
+                            .clickable(role = Role.Tab) { selectedMode = mode }
                             .padding(
                                 horizontal = SpacingTokens.Small,
                                 vertical = SpacingTokens.ExtraSmall
@@ -173,6 +178,19 @@ fun HourlyForecastStrip(
             color = GlassCardDividerColor
         )
 
+        val inspectedItem = inspectedIndex?.let { hourlyItems.getOrNull(it) }
+        if (inspectedItem != null) {
+            val precipFormatted = String.format(Locale.US, "%.1fmm", inspectedItem.precipitationMm)
+            Text(
+                text = "${inspectedItem.hourLabel} · ${inspectedItem.conditionText} · ${inspectedItem.rainProbability}% ($precipFormatted) · Wind ${inspectedItem.windSpeedKmH} km/h · UV ${inspectedItem.uvIndex}",
+                style = MaterialTheme.typography.labelMedium,
+                color = curveAccentColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(horizontal = SpacingTokens.Base)
+            )
+        }
+
         // Zero-gap LazyRow so adjacent spline segments weld seamlessly edge-to-edge
         LazyRow(
             state = listState,
@@ -184,6 +202,7 @@ fun HourlyForecastStrip(
                 val prevVal = metricValues.getOrNull(index - 1)
                 val currVal = metricValues.getOrElse(index) { 0f }
                 val nextVal = metricValues.getOrNull(index + 1)
+                val showMidnightDivider = index > 0 && isMidnightBoundaryLabel(item.hourLabel)
 
                 HourlyItemCard(
                     item = item,
@@ -195,7 +214,13 @@ fun HourlyForecastStrip(
                     maxVal = maxMetric,
                     accentColor = curveAccentColor,
                     isFirst = index == 0,
-                    isLast = index == hourlyItems.lastIndex
+                    isLast = index == hourlyItems.lastIndex,
+                    isSelected = inspectedIndex == index,
+                    showMidnightDivider = showMidnightDivider,
+                    onClick = {
+                        inspectedIndex = if (inspectedIndex == index) null else index
+                        onVisibleHourChanged?.invoke(item)
+                    }
                 )
             }
         }
@@ -234,6 +259,9 @@ private fun HourlyItemCard(
     accentColor: Color,
     isFirst: Boolean,
     isLast: Boolean,
+    isSelected: Boolean = false,
+    showMidnightDivider: Boolean = false,
+    onClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val isNow = item.hourLabel.equals("Now", ignoreCase = true)
@@ -247,7 +275,7 @@ private fun HourlyItemCard(
 
     val subReadout = when (mode) {
         HourlyDimensionMode.TEMP -> if (item.rainProbability >= 20) "${item.rainProbability}%" else ""
-        HourlyDimensionMode.PRECIP -> if (item.precipitationMm > 0.0) "${item.precipitationMm}mm" else "Dry"
+        HourlyDimensionMode.PRECIP -> if (item.precipitationMm > 0.0) String.format(Locale.US, "%.1fmm", item.precipitationMm) else "Dry"
         HourlyDimensionMode.WIND -> "km/h"
         HourlyDimensionMode.UV -> "${item.tempDegrees}°"
     }
@@ -256,9 +284,20 @@ private fun HourlyItemCard(
         modifier = modifier
             .width(ComponentTokens.HourlyCardWidth)
             .height(ComponentTokens.HourlyCardHeight)
+            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
     ) {
-        // Subtle vertical glass pill highlight behind "Now" column (inset horizontally so curve stays unbroken)
-        if (isNow) {
+        if (showMidnightDivider) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.CenterStart)
+                    .width(BorderTokens.Hairline)
+                    .fillMaxHeight(0.84f)
+                    .background(GlassCardDividerColor)
+            )
+        }
+
+        // Subtle vertical glass pill highlight behind "Now" or tapped inspection column
+        if (isNow || isSelected) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -275,7 +314,10 @@ private fun HourlyItemCard(
                     .border(
                         width = BorderTokens.Hairline,
                         brush = Brush.verticalGradient(
-                            colors = listOf(GlassRimSpecularTop, GlassRimSpecularBottom)
+                            colors = listOf(
+                                if (isSelected) accentColor.copy(alpha = 0.7f) else GlassRimSpecularTop,
+                                GlassRimSpecularBottom
+                            )
                         ),
                         shape = RoundedCornerShape(CornerTokens.Medium)
                     )
@@ -468,4 +510,9 @@ internal fun HourlyCurveSegment(
             )
         }
     }
+}
+
+private fun isMidnightBoundaryLabel(label: String): Boolean {
+    val clean = label.trim()
+    return clean == "00:00" || clean.equals("12 AM", ignoreCase = true) || clean == "00" || clean.equals("Midnight", ignoreCase = true)
 }

@@ -35,6 +35,8 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.listSaver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -43,28 +45,60 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.lifecycle.compose.LifecycleResumeEffect
+import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.google.weatherapp.data.map.WeatherMapLayer
 import com.google.weatherapp.data.model.DailyItem
 import com.google.weatherapp.data.model.HeroWeather
 import com.google.weatherapp.data.model.HourlyItem
 import com.google.weatherapp.data.model.SavedLocation
+import com.google.weatherapp.data.model.SeverityRiskLevel
 import com.google.weatherapp.data.model.SkyThemeType
 import com.google.weatherapp.data.model.WeatherEffectType
 import com.google.weatherapp.theme.*
 import com.google.weatherapp.ui.components.*
 import com.google.weatherapp.ui.map.WeatherMapLaunchConfig
 import com.google.weatherapp.ui.map.WeatherMapScreen
-import com.google.weatherapp.update.AppUpdateManager
-import com.google.weatherapp.update.UpdateCheckState
-import com.google.weatherapp.update.UpdateDownloadState
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.launch
 import java.time.LocalTime
 import sh.calvin.reorderable.ReorderableItem
 import sh.calvin.reorderable.rememberReorderableLazyListState
+
+private val WeatherMapLaunchConfigSaver = listSaver<WeatherMapLaunchConfig?, Any>(
+    save = { cfg ->
+        if (cfg == null) {
+            emptyList()
+        } else {
+            listOf(
+                cfg.latitude,
+                cfg.longitude,
+                cfg.placeName,
+                cfg.timezone ?: "",
+                cfg.initialLayer.name,
+                cfg.sessionId
+            )
+        }
+    },
+    restore = { list ->
+        if (list.isEmpty()) {
+            null
+        } else {
+            WeatherMapLaunchConfig(
+                latitude = list[0] as Double,
+                longitude = list[1] as Double,
+                placeName = list[2] as String,
+                timezone = (list[3] as String).ifBlank { null },
+                initialLayer = runCatching { WeatherMapLayer.valueOf(list[4] as String) }
+                    .getOrDefault(WeatherMapLayer.WIND),
+                sessionId = list[5] as Long
+            )
+        }
+    }
+)
 
 enum class DashboardSection {
     HERO, ALERT, HOURLY, DAILY, TELEMETRY
@@ -74,9 +108,12 @@ enum class DashboardSection {
 @Composable
 fun WeatherScreen(
     viewModel: WeatherViewModel,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    pendingDeepLink: com.google.weatherapp.NotificationDeepLink? = null,
+    onConsumeDeepLink: () -> Unit = {}
 ) {
     val pageStates by viewModel.pageStates.collectAsStateWithLifecycle()
+    val pageStories by viewModel.pageStories.collectAsStateWithLifecycle()
     val refreshingPages by viewModel.refreshingPages.collectAsStateWithLifecycle()
     val savedLocations by viewModel.savedLocations.collectAsStateWithLifecycle()
     val selectedCustomLocation by viewModel.selectedCustomLocation.collectAsStateWithLifecycle()
@@ -84,6 +121,10 @@ fun WeatherScreen(
     val navigationEvent by viewModel.navigationEvent.collectAsStateWithLifecycle()
     val isDownloadingOfflinePack by viewModel.isDownloadingOfflinePack.collectAsStateWithLifecycle()
     val cachedPageTimestamps by viewModel.cachedPageTimestamps.collectAsStateWithLifecycle()
+    val updateCheckState by viewModel.updateCheckState.collectAsStateWithLifecycle()
+    val updateDownloadState by viewModel.updateDownloadState.collectAsStateWithLifecycle()
+    val showUpdateDialog by viewModel.showUpdateDialog.collectAsStateWithLifecycle()
+    val canInstallUnknownApps by viewModel.canInstallUnknownApps.collectAsStateWithLifecycle()
 
     val pages = remember(savedLocations) {
         listOf<SavedLocation?>(null) + savedLocations
@@ -104,9 +145,11 @@ fun WeatherScreen(
     var showLocationPicker by remember { mutableStateOf(false) }
     var showNotificationSheet by remember { mutableStateOf(false) }
     var showMenu by remember { mutableStateOf(false) }
-    var activeWeatherMapLaunch by remember { mutableStateOf<WeatherMapLaunchConfig?>(null) }
+    var alertExpandSignal by remember { mutableIntStateOf(0) }
+    var activeWeatherMapLaunch by rememberSaveable(stateSaver = WeatherMapLaunchConfigSaver) {
+        mutableStateOf<WeatherMapLaunchConfig?>(null)
+    }
 
-    val coroutineScope = rememberCoroutineScope()
     val latestPages by rememberUpdatedState(pages)
     val latestNavigationEvent by rememberUpdatedState(navigationEvent)
     var isProgrammaticScroll by remember { mutableStateOf(false) }
@@ -169,22 +212,33 @@ fun WeatherScreen(
         }
     }
 
-    // Keep adjacent neighbor pages warmed so swiping lands on real data instead of skeletons
-    LaunchedEffect(pagerState.settledPage, pages.size) {
+    // Keep adjacent neighbor pages warmed so swiping lands on real data instead of skeletons,
+    // and trigger AI Weather Story ONLY for the settled active page.
+    val settledPageKey = WeatherViewModel.pageKeyFor(pages.getOrNull(pagerState.settledPage))
+    val settledPageState = pageStates[settledPageKey]
+    LaunchedEffect(pagerState.settledPage, pages.size, settledPageState) {
         viewModel.prefetchAdjacentPages(pagerState.settledPage)
+        viewModel.requestStoryForSettledPage(pagerState.settledPage)
     }
-    val updateManager = remember { AppUpdateManager(context) }
-    var updateCheckState by remember { mutableStateOf<UpdateCheckState>(UpdateCheckState.Idle) }
-    var updateDownloadState by remember { mutableStateOf<UpdateDownloadState>(UpdateDownloadState.Idle) }
-    var showUpdateDialog by remember { mutableStateOf(false) }
-    var downloadedApkFile by remember { mutableStateOf<java.io.File?>(null) }
-    var downloadJob by remember { mutableStateOf<Job?>(null) }
-    var canInstallUnknownApps by remember { mutableStateOf(updateManager.canInstallUnknownApps()) }
     var easterEggTapCount by remember { mutableIntStateOf(0) }
     var lastEasterEggTapTime by remember { mutableLongStateOf(0L) }
+    val snackbarHostState = remember { SnackbarHostState() }
+    LaunchedEffect(viewModel) {
+        viewModel.refreshErrorEvent.collect { msg ->
+            snackbarHostState.showSnackbar(msg)
+        }
+    }
 
-    LifecycleResumeEffect(Unit) {
-        canInstallUnknownApps = updateManager.canInstallUnknownApps()
+    LifecycleStartEffect(viewModel) {
+        viewModel.onAppForegrounded()
+        onStopOrDispose {
+            viewModel.onAppBackgrounded()
+        }
+    }
+
+    LifecycleResumeEffect(viewModel) {
+        viewModel.refreshInstallPermissionStatus()
+        viewModel.onAppResumed()
         onPauseOrDispose { }
     }
 
@@ -227,15 +281,9 @@ fun WeatherScreen(
         }
     }
 
-    LaunchedEffect(Unit) {
-        val result = updateManager.checkForUpdates(forceUpdate = false)
-        if (result is UpdateCheckState.UpdateAvailable && !showUpdateDialog) {
-            updateCheckState = result
-            showUpdateDialog = true
-        }
+    LaunchedEffect(viewModel) {
+        viewModel.checkForUpdatesSilentlyOnce()
     }
-
-    var activeEffectOverride by remember { mutableStateOf<WeatherEffectType?>(null) }
 
     val visiblePageLocation = pages.getOrNull(pagerState.currentPage)
     val isPendingSnap = navigationEvent.seq != handledNavigationSeq && navigationEvent.snapImmediately
@@ -249,16 +297,12 @@ fun WeatherScreen(
 
     val defaultEffect = remember { getDefaultWeatherEffect() }
     val resolvedEffect = when (val state = visibleUiState) {
-        is WeatherUiState.Success -> activeEffectOverride ?: resolveActiveEffect(state.data.hero)
+        is WeatherUiState.Success -> resolveActiveEffect(state.data.hero)
         else -> defaultEffect
     }
 
     val isDaytime = when (val state = visibleUiState) {
-        is WeatherUiState.Success -> {
-            if (activeEffectOverride == WeatherEffectType.CLEAR_NIGHT) false
-            else if (activeEffectOverride == WeatherEffectType.CLEAR_DAY) true
-            else state.data.hero.isDaytime
-        }
+        is WeatherUiState.Success -> state.data.hero.isDaytime
         else -> defaultEffect != WeatherEffectType.CLEAR_NIGHT
     }
 
@@ -276,24 +320,24 @@ fun WeatherScreen(
         resolveSkyGradientStopColors(resolvedEffect, isDaytime)
     }
 
-    val skyTop by animateColorAsState(
+    val skyTopState = animateColorAsState(
         targetValue = targetSkyPalette.first,
         animationSpec = tween(durationMillis = 900),
         label = "sky_top"
     )
-    val skyMid by animateColorAsState(
+    val skyMidState = animateColorAsState(
         targetValue = targetSkyPalette.second,
         animationSpec = tween(durationMillis = 900),
         label = "sky_mid"
     )
-    val skyBottom by animateColorAsState(
+    val skyBottomState = animateColorAsState(
         targetValue = targetSkyPalette.third,
         animationSpec = tween(durationMillis = 900),
         label = "sky_bottom"
     )
 
     var isScrolledPastHero by remember { mutableStateOf(false) }
-    val topBarScrimAlpha by animateFloatAsState(
+    val topBarScrimAlphaState = animateFloatAsState(
         targetValue = if (isScrolledPastHero) 1f else 0f,
         animationSpec = tween(durationMillis = 260),
         label = "topbar_scrim_alpha"
@@ -355,16 +399,33 @@ fun WeatherScreen(
         }
     }
 
+    LaunchedEffect(pendingDeepLink?.seq) {
+        val deepLink = pendingDeepLink ?: return@LaunchedEffect
+        viewModel.selectPageIndex(0)
+        when (deepLink.action) {
+            com.google.weatherapp.notification.WeatherNotificationHelper.DEEP_LINK_OPEN_MAP -> {
+                val targetLayer = WeatherMapLayer.entries.firstOrNull { it.name == deepLink.mapLayerName }
+                    ?: WeatherMapLayer.STORMS
+                openWeatherMap(targetLayer)
+            }
+            com.google.weatherapp.notification.WeatherNotificationHelper.DEEP_LINK_OPEN_ALERT_DETAILS -> {
+                alertExpandSignal++
+            }
+            com.google.weatherapp.notification.WeatherNotificationHelper.DEEP_LINK_OPEN_FORECAST -> Unit
+        }
+        onConsumeDeepLink()
+    }
+
     CompositionLocalProvider(LocalSkyIsBright provides isBrightSky) {
         Box(
             modifier = modifier
                 .fillMaxSize()
-                .background(
-                    brush = Brush.verticalGradient(
-                        colors = listOf(skyTop, skyMid, skyBottom)
-                    )
-                )
                 .drawBehind {
+                    drawRect(
+                        brush = Brush.verticalGradient(
+                            colors = listOf(skyTopState.value, skyMidState.value, skyBottomState.value)
+                        )
+                    )
                     // Subtle zenith atmospheric depth & golden-hour/nocturnal horizon bloom
                     drawRect(
                         brush = Brush.verticalGradient(
@@ -426,9 +487,19 @@ fun WeatherScreen(
                     modifier = Modifier.fillMaxSize()
                 )
             } else {
-            if (visibleUiState is WeatherUiState.Success) {
+            val liveWeather = (visibleUiState as? WeatherUiState.Success)?.data
+            if (liveWeather != null) {
+                val modalOverlayOpen = selectedDay != null ||
+                    showLocationPicker ||
+                    showNotificationSheet ||
+                    showUpdateDialog
+                val liveIntensity = remember(resolvedEffect, liveWeather) {
+                    computeEffectIntensity(resolvedEffect, liveWeather)
+                }
                 WeatherEffectOverlay(
                     effectType = resolvedEffect,
+                    intensity = liveIntensity,
+                    isPaused = modalOverlayOpen,
                     modifier = Modifier.fillMaxSize()
                 )
             }
@@ -449,15 +520,19 @@ fun WeatherScreen(
             )
 
             Scaffold(
+                snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
                 topBar = {
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .background(GlassHeaderScrim.copy(alpha = 0.82f * topBarScrimAlpha))
                             .drawBehind {
-                                if (topBarScrimAlpha > 0.05f) {
+                                val alpha = topBarScrimAlphaState.value
+                                if (alpha > 0.01f) {
+                                    drawRect(GlassHeaderScrim.copy(alpha = 0.82f * alpha))
+                                }
+                                if (alpha > 0.05f) {
                                     drawLine(
-                                        color = GlassCardBorderLight.copy(alpha = 0.45f * topBarScrimAlpha),
+                                        color = GlassCardBorderLight.copy(alpha = 0.45f * alpha),
                                         start = Offset(0f, size.height),
                                         end = Offset(size.width, size.height),
                                         strokeWidth = 1f
@@ -472,6 +547,7 @@ fun WeatherScreen(
                                     horizontalArrangement = Arrangement.spacedBy(SpacingTokens.Small),
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(CornerTokens.Small))
+                                        .clearAndSetSemantics { contentDescription = "Almanac" }
                                         .clickable(
                                             indication = null,
                                             interactionSource = remember { MutableInteractionSource() }
@@ -497,12 +573,7 @@ fun WeatherScreen(
                                                     "OTA Update Test Mode Activated!",
                                                     Toast.LENGTH_SHORT
                                                 ).show()
-                                                showUpdateDialog = true
-                                                updateCheckState = UpdateCheckState.Checking
-                                                updateDownloadState = UpdateDownloadState.Idle
-                                                coroutineScope.launch {
-                                                    updateCheckState = updateManager.checkForUpdates(forceUpdate = true)
-                                                }
+                                                viewModel.checkForUpdatesManual(forceUpdate = true)
                                             }
                                         }
                                 ) {
@@ -540,27 +611,10 @@ fun WeatherScreen(
                                                     style = MaterialTheme.typography.labelMedium,
                                                     fontWeight = FontWeight.SemiBold,
                                                     color = SkyTextPrimary,
-                                                    maxLines = 1
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
                                                 )
                                             }
-                                        }
-                                    }
-
-                                    if (activeEffectOverride != null) {
-                                        Surface(
-                                            color = GlassCardBackgroundDark,
-                                            shape = RoundedCornerShape(CornerTokens.Pill),
-                                            border = BorderStroke(BorderTokens.Hairline, GlassCardBorderLight)
-                                        ) {
-                                            Text(
-                                                text = "Preview",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = SkyTextSecondary,
-                                                modifier = Modifier.padding(
-                                                    horizontal = SpacingTokens.Small,
-                                                    vertical = SpacingTokens.ExtraSmall
-                                                )
-                                            )
                                         }
                                     }
                                 }
@@ -568,40 +622,56 @@ fun WeatherScreen(
                             actions = {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(SpacingTokens.Small),
-                                    modifier = Modifier.padding(end = SpacingTokens.Small)
+                                    modifier = Modifier.padding(end = SpacingTokens.ExtraSmall)
                                 ) {
-                                    // Quick Frosted Location Switcher Button
+                                    // Quick Frosted Location Switcher Button (48dp touch target)
                                     Box(
                                         contentAlignment = Alignment.Center,
                                         modifier = Modifier
-                                            .size(ComponentTokens.TopBarActionButtonSize)
-                                            .luminousGlass(cornerRadius = CornerTokens.Pill)
-                                            .clickable { showLocationPicker = true }
+                                            .size(SpacingTokens.Jumbo)
+                                            .clip(CircleShape)
+                                            .clickable {
+                                                viewModel.refreshCachedTimestamps()
+                                                showLocationPicker = true
+                                            }
                                     ) {
-                                        Icon(
-                                            imageVector = Icons.Default.LocationOn,
-                                            contentDescription = "Switch City",
-                                            tint = SkyTextPrimary,
-                                            modifier = Modifier.size(IconSizeTokens.Small)
-                                        )
-                                    }
-
-                                    // Frosted Options Menu Button
-                                    Box {
                                         Box(
                                             contentAlignment = Alignment.Center,
                                             modifier = Modifier
                                                 .size(ComponentTokens.TopBarActionButtonSize)
                                                 .luminousGlass(cornerRadius = CornerTokens.Pill)
-                                                .clickable { showMenu = true }
                                         ) {
                                             Icon(
-                                                imageVector = Icons.Default.MoreVert,
-                                                contentDescription = "Options menu",
+                                                imageVector = Icons.Default.LocationOn,
+                                                contentDescription = "Switch City",
                                                 tint = SkyTextPrimary,
                                                 modifier = Modifier.size(IconSizeTokens.Small)
                                             )
+                                        }
+                                    }
+
+                                    // Frosted Options Menu Button (48dp touch target)
+                                    Box {
+                                        Box(
+                                            contentAlignment = Alignment.Center,
+                                            modifier = Modifier
+                                                .size(SpacingTokens.Jumbo)
+                                                .clip(CircleShape)
+                                                .clickable { showMenu = true }
+                                        ) {
+                                            Box(
+                                                contentAlignment = Alignment.Center,
+                                                modifier = Modifier
+                                                    .size(ComponentTokens.TopBarActionButtonSize)
+                                                    .luminousGlass(cornerRadius = CornerTokens.Pill)
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Default.MoreVert,
+                                                    contentDescription = "Options menu",
+                                                    tint = SkyTextPrimary,
+                                                    modifier = Modifier.size(IconSizeTokens.Small)
+                                                )
+                                            }
                                         }
 
                                         DropdownMenu(
@@ -652,6 +722,7 @@ fun WeatherScreen(
                                                 },
                                                 onClick = {
                                                     showMenu = false
+                                                    viewModel.refreshCachedTimestamps()
                                                     showLocationPicker = true
                                                 }
                                             )
@@ -694,12 +765,7 @@ fun WeatherScreen(
                                                 },
                                                 onClick = {
                                                     showMenu = false
-                                                    showUpdateDialog = true
-                                                    updateCheckState = UpdateCheckState.Checking
-                                                    updateDownloadState = UpdateDownloadState.Idle
-                                                    coroutineScope.launch {
-                                                        updateCheckState = updateManager.checkForUpdates()
-                                                    }
+                                                    viewModel.checkForUpdatesManual(forceUpdate = false)
                                                 }
                                             )
                                         }
@@ -838,7 +904,17 @@ fun WeatherScreen(
                                         ),
                                         verticalArrangement = Arrangement.spacedBy(SpacingTokens.Base)
                                     ) {
-                                        items(widgetOrder, key = { it.name }) { widget ->
+                                        val showAlertSection = data.alert.isVisible && (
+                                            data.alert.riskLevel != SeverityRiskLevel.LOW ||
+                                                data.alert.officialAlerts.isNotEmpty() ||
+                                                data.alert.liveSatellite?.hasActiveStormOrLightning == true
+                                            )
+                                        val visibleWidgets = if (showAlertSection) {
+                                            widgetOrder
+                                        } else {
+                                            widgetOrder.filter { it != DashboardSection.ALERT }
+                                        }
+                                        items(visibleWidgets, key = { it.name }) { widget ->
                                             ReorderableItem(reorderableState, key = widget.name) { isDragging ->
                                                 val dragScale by animateFloatAsState(
                                                     targetValue = if (isDragging) 1.02f else 1f,
@@ -880,12 +956,16 @@ fun WeatherScreen(
                                                             viewModel.selectPageIndex(idx)
                                                         },
                                                         onLocationClick = { showLocationPicker = true },
-                                                        modifier = widgetModifier
+                                                        modifier = widgetModifier,
+                                                        storyText = pageStories[pageKey],
+                                                        ensemble = data.ensemble,
+                                                        isActivePage = pageIndex == pagerState.settledPage
                                                     )
                                                     DashboardSection.ALERT -> SevereWeatherAlertPill(
                                                         alert = data.alert,
                                                         onOpenStormMap = { openWeatherMap(WeatherMapLayer.STORMS) },
-                                                        modifier = widgetModifier
+                                                        modifier = widgetModifier,
+                                                        expandSignal = alertExpandSignal
                                                     )
                                                     DashboardSection.HOURLY -> HourlyForecastStrip(
                                                         hourlyItems = data.hourlyList,
@@ -975,6 +1055,7 @@ fun WeatherScreen(
                             searchState = searchState,
                             isDownloadingOfflinePack = isDownloadingOfflinePack,
                             cachedPageTimestamps = cachedPageTimestamps,
+                            pageStates = pageStates,
                             onDownloadOfflinePack = {
                                 viewModel.downloadOfflinePack { synced, total ->
                                     val msg = when {
@@ -992,6 +1073,8 @@ fun WeatherScreen(
                                 showLocationPicker = false
                             },
                             onRemoveSavedLocation = { viewModel.removeSavedLocation(it) },
+                            onReorderSavedLocations = { from, to -> viewModel.reorderSavedLocations(from, to) },
+                            onRestoreSavedLocation = { loc, idx -> viewModel.restoreSavedLocation(loc, idx) },
                             onDismiss = {
                                 viewModel.searchCities("")
                                 showLocationPicker = false
@@ -1001,8 +1084,10 @@ fun WeatherScreen(
 
                     if (showNotificationSheet) {
                         val successData = (visibleUiState as? WeatherUiState.Success)?.data
+                        val gpsData = (pageStates[WeatherViewModel.PAGE_KEY_GPS] as? WeatherUiState.Success)?.data
                         EveningForecastSheet(
                             weatherData = successData,
+                            deviceWeatherData = gpsData,
                             onDismiss = { showNotificationSheet = false }
                         )
                     }
@@ -1012,42 +1097,28 @@ fun WeatherScreen(
                             checkState = updateCheckState,
                             downloadState = updateDownloadState,
                             canInstallUnknownApps = canInstallUnknownApps,
-                            onDismiss = {
-                                downloadJob?.cancel()
-                                downloadJob = null
-                                showUpdateDialog = false
-                                updateDownloadState = UpdateDownloadState.Idle
-                            },
-                            onForceUpdateCheck = {
-                                downloadJob?.cancel()
-                                downloadJob = null
-                                updateCheckState = UpdateCheckState.Checking
-                                updateDownloadState = UpdateDownloadState.Idle
-                                coroutineScope.launch {
-                                    updateCheckState = updateManager.checkForUpdates(forceUpdate = true)
-                                }
-                            },
-                            onStartDownload = { url ->
-                                downloadJob?.cancel()
-                                downloadJob = coroutineScope.launch {
-                                    updateDownloadState = UpdateDownloadState.Downloading(0f, 0L, 0L)
-                                    val result = updateManager.downloadApk(url) { progress, read, total ->
-                                        updateDownloadState = UpdateDownloadState.Downloading(progress, read, total)
-                                    }
-                                    result.onSuccess { file ->
-                                        downloadedApkFile = file
-                                        canInstallUnknownApps = updateManager.canInstallUnknownApps()
-                                        updateDownloadState = UpdateDownloadState.ReadyToInstall(file.absolutePath)
-                                    }.onFailure { err ->
-                                        updateDownloadState = UpdateDownloadState.Error(err.message ?: "Download failed")
-                                    }
-                                }
-                            },
+                            onDismiss = { viewModel.dismissUpdateDialog() },
+                            onForceUpdateCheck = { viewModel.checkForUpdatesManual(forceUpdate = true) },
+                            onRetryCheck = { viewModel.checkForUpdatesManual(forceUpdate = false) },
+                            onStartDownload = { url -> viewModel.startUpdateDownload(url) },
+                            onCancelDownload = { viewModel.cancelUpdateDownload() },
                             onRequestInstallPermission = {
-                                updateManager.openUnknownAppInstallSettings()
+                                if (!viewModel.openUnknownAppInstallSettings()) {
+                                    Toast.makeText(
+                                        context,
+                                        "Unable to open app install settings on this device.",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
                             },
                             onInstallApk = {
-                                downloadedApkFile?.let { updateManager.installApk(it) }
+                                if (!viewModel.installDownloadedApk()) {
+                                    Toast.makeText(
+                                        context,
+                                        "Unable to launch package installer.",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
                             }
                         )
                     }
@@ -1106,6 +1177,36 @@ internal fun resolveActiveEffect(hero: HeroWeather, choice: WeatherEffectType = 
     }
 }
 
+internal fun computeEffectIntensity(
+    effectType: WeatherEffectType,
+    data: com.google.weatherapp.data.model.WeatherDashboardData?
+): Float {
+    if (data == null) return 1.0f
+    return when (effectType) {
+        WeatherEffectType.RAIN, WeatherEffectType.THUNDERSTORM -> {
+            val rate = maxOf(
+                data.nowcast?.maxRateMmH ?: 0.0,
+                data.telemetry.precipitationMm / 4.0
+            )
+            when {
+                rate >= 8.0 -> 1.25f
+                rate >= 2.5 -> 1.0f
+                rate > 0.1 -> 0.72f
+                else -> 0.55f
+            }
+        }
+        WeatherEffectType.SNOW -> {
+            val mm = data.nowcast?.maxRateMmH ?: data.telemetry.precipitationMm
+            if (mm >= 3.0) 1.15f else 0.80f
+        }
+        WeatherEffectType.CLOUDY -> {
+            val wind = data.telemetry.windSpeedKmH
+            if (wind >= 35) 1.15f else 0.85f
+        }
+        else -> 1.0f
+    }
+}
+
 internal fun resolveActiveEffectForDay(day: DailyItem, choice: WeatherEffectType = WeatherEffectType.AUTO): WeatherEffectType {
     if (choice != WeatherEffectType.AUTO) return choice
     val cond = day.conditionText.ifBlank { day.dayConditionText }.lowercase()
@@ -1133,7 +1234,7 @@ internal fun resolveActiveEffectForNight(day: DailyItem, choice: WeatherEffectTy
             WeatherEffectType.THUNDERSTORM
         cond.contains("snow") || cond.contains("sleet") || cond.contains("blizzard") || cond.contains("ice") || cond.contains("flurr") ->
             WeatherEffectType.SNOW
-        cond.contains("rain") || cond.contains("drizzle") || cond.contains("shower") || (!isClearOrSunny && day.rainProbability >= 40) ->
+        cond.contains("rain") || cond.contains("drizzle") || cond.contains("shower") || (!isClearOrSunny && day.nightRainProbability >= 40) ->
             WeatherEffectType.RAIN
         cond.contains("cloud") || cond.contains("overcast") || cond.contains("fog") || cond.contains("mist") || (!isClearOrSunny && day.cloudCoverPercent >= 60) ->
             WeatherEffectType.CLOUDY

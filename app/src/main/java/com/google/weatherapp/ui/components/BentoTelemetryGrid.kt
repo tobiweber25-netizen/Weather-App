@@ -41,6 +41,8 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
@@ -55,7 +57,7 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 
 private enum class TelemetryMetricType {
-    WIND, PRECIPITATION, UV, HUMIDITY
+    WIND, PRESSURE, PRECIPITATION, UV, HUMIDITY, AQI
 }
 
 @Composable
@@ -131,12 +133,29 @@ fun BentoTelemetryGrid(
 
             val isPressureAvailable = telemetry.pressureHpa > 0
             val isStationPressure = telemetry.pressureLabel.contains("Station", ignoreCase = true)
+            val pressureTrendDelta = remember(hourlyList, telemetry.pressureHpa) {
+                if (!isPressureAvailable) 0
+                else {
+                    val sample = hourlyList.getOrNull(3)?.pressureHpa
+                        ?.takeIf { it > 0 }
+                        ?: hourlyList.drop(1).firstOrNull { it.pressureHpa > 0 }?.pressureHpa
+                    if (sample != null) sample - telemetry.pressureHpa else 0
+                }
+            }
             val pressureMood = when {
                 !isPressureAvailable -> "Sensor unavailable"
                 isStationPressure -> "Station pressure"
-                telemetry.pressureHpa < 1005 -> "Low pressure"
-                telemetry.pressureHpa > 1022 -> "High pressure"
+                pressureTrendDelta >= 2 -> "Rising (+$pressureTrendDelta hPa/3h)"
+                pressureTrendDelta <= -2 -> "Falling ($pressureTrendDelta hPa/3h)"
+                telemetry.pressureHpa < 1005 -> "Low · Steady"
+                telemetry.pressureHpa > 1022 -> "High · Steady"
                 else -> "Steady · Sea level"
+            }
+            val pressureSeries = remember(hourlyList, telemetry.pressureHpa) {
+                if (!isPressureAvailable || hourlyList.none { it.pressureHpa > 0 }) emptyList()
+                else hourlyList.map {
+                    (if (it.pressureHpa > 0) it.pressureHpa else telemetry.pressureHpa).toFloat()
+                }
             }
 
             BentoGlassTile(
@@ -144,7 +163,13 @@ fun BentoTelemetryGrid(
                 value = if (isPressureAvailable) "${telemetry.pressureHpa} hPa" else "—",
                 subtitle = pressureMood,
                 icon = Icons.Default.Compress,
-                onClick = null,
+                isExpanded = expandedMetric == TelemetryMetricType.PRESSURE,
+                isExpandable = pressureSeries.isNotEmpty(),
+                onClick = {
+                    if (pressureSeries.isNotEmpty()) {
+                        expandedMetric = if (expandedMetric == TelemetryMetricType.PRESSURE) null else TelemetryMetricType.PRESSURE
+                    }
+                },
                 gaugeContent = {
                     BarometerArcGauge(
                         pressureHpa = telemetry.pressureHpa,
@@ -176,15 +201,46 @@ fun BentoTelemetryGrid(
             )
         }
 
+        // Expandable 24h Sparkline Drawer for Barometric Pressure
+        AnimatedVisibility(
+            visible = expandedMetric == TelemetryMetricType.PRESSURE,
+            enter = expandVertically() + fadeIn(),
+            exit = shrinkVertically() + fadeOut()
+        ) {
+            val pressureData = remember(hourlyList, telemetry.pressureHpa) {
+                hourlyList.map {
+                    (if (it.pressureHpa > 0) it.pressureHpa else telemetry.pressureHpa).toFloat()
+                }
+            }
+            ExpandedSparklineGlassCard(
+                title = "24-HOUR BAROMETRIC PRESSURE",
+                unitSuffix = " hPa",
+                data = pressureData,
+                timeLabels = timeAxisLabels,
+                accentColor = TempBarMildColor,
+                actionLabel = if (onOpenWeatherMap != null) "View Live Pressure Map" else null,
+                onActionClick = onOpenWeatherMap?.let { cb -> { cb(WeatherMapLayer.PRESSURE) } }
+            )
+        }
+
         // Row 3: UV Index & Precipitation (Both Expandable)
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(SpacingTokens.Small)
         ) {
-            val uvSubtitle = if (telemetry.maxUvIndex > telemetry.uvIndex) {
-                "${telemetry.uvCategory} · Peak ${telemetry.maxUvIndex} today"
-            } else {
-                "${telemetry.uvCategory} exposure"
+            val uvWindowLabel = remember(hourlyList) {
+                val highHours = hourlyList.filter { it.uvIndex >= 6 }
+                val targetHours = highHours.ifEmpty { hourlyList.filter { it.uvIndex >= 3 } }
+                when {
+                    targetHours.size >= 2 -> "SPF ${targetHours.first().hourLabel}–${targetHours.last().hourLabel}"
+                    targetHours.size == 1 -> "SPF at ${targetHours.first().hourLabel}"
+                    else -> null
+                }
+            }
+            val uvSubtitle = when {
+                uvWindowLabel != null -> "${telemetry.uvCategory} · $uvWindowLabel"
+                telemetry.maxUvIndex > telemetry.uvIndex -> "${telemetry.uvCategory} · Peak ${telemetry.maxUvIndex} today"
+                else -> "${telemetry.uvCategory} exposure"
             }
 
             BentoGlassTile(
@@ -259,15 +315,28 @@ fun BentoTelemetryGrid(
         }
 
         // Row 4: Humidity & Air Quality (AQI)
+        val isAqiAvailable = telemetry.aqiCategory != "Unavailable" && telemetry.aqiCategory != "N/A"
+        val isEuropeanAqi = telemetry.aqiScaleLabel.contains("EU", ignoreCase = true)
+        val aqiScalePrefix = if (isEuropeanAqi) "EU AQI" else "US AQI"
+
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(SpacingTokens.Small)
         ) {
             val isHumidityAvailable = telemetry.humidityPercent >= 0
+            val dewComfort = remember(telemetry.dewPointDegrees) {
+                when {
+                    telemetry.dewPointDegrees < 10 -> "Dry"
+                    telemetry.dewPointDegrees <= 15 -> "Comfortable"
+                    telemetry.dewPointDegrees <= 18 -> "Noticeable"
+                    telemetry.dewPointDegrees <= 21 -> "Muggy"
+                    else -> "Oppressive"
+                }
+            }
             val humiditySubtitle = when {
                 !isHumidityAvailable -> "Sensor unavailable"
                 telemetry.isDewPointUnavailable -> "Dew point —"
-                else -> "Dew point ${telemetry.dewPointDegrees}°"
+                else -> "Dew ${telemetry.dewPointDegrees}° · $dewComfort"
             }
             BentoGlassTile(
                 title = "HUMIDITY",
@@ -293,9 +362,7 @@ fun BentoTelemetryGrid(
                 modifier = Modifier.weight(1f)
             )
 
-            val isAqiAvailable = telemetry.aqiCategory != "Unavailable" && telemetry.aqiCategory != "N/A"
             val aqiDisplay = if (isAqiAvailable) "${telemetry.aqiValue}" else "—"
-            val aqiScalePrefix = if (telemetry.aqiScaleLabel.contains("EU", ignoreCase = true)) "EU AQI" else "US AQI"
             val aqiSubtitle = when {
                 isAqiAvailable && telemetry.dominantPollutantLabel.isNotBlank() && telemetry.dominantPollutantLabel != "Air sensor active" ->
                     "${telemetry.aqiCategory} · ${telemetry.dominantPollutantLabel}"
@@ -309,12 +376,18 @@ fun BentoTelemetryGrid(
                 value = aqiDisplay,
                 subtitle = aqiSubtitle,
                 icon = Icons.Default.Eco,
-                onClick = null,
+                isExpanded = expandedMetric == TelemetryMetricType.AQI,
+                isExpandable = isAqiAvailable,
+                onClick = {
+                    if (isAqiAvailable) {
+                        expandedMetric = if (expandedMetric == TelemetryMetricType.AQI) null else TelemetryMetricType.AQI
+                    }
+                },
                 gaugeContent = {
                     AqiSpectrumMicroGauge(
                         aqiValue = telemetry.aqiValue,
                         isAvailable = isAqiAvailable,
-                        isEuropeanScale = telemetry.aqiScaleLabel.contains("EU", ignoreCase = true),
+                        isEuropeanScale = isEuropeanAqi,
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(ComponentTokens.BentoGaugeHeight)
@@ -337,6 +410,22 @@ fun BentoTelemetryGrid(
                 data = humidityData,
                 timeLabels = timeAxisLabels,
                 accentColor = TempBarCoolColor
+            )
+        }
+
+        // Expandable Health Guidance Drawer for Air Quality
+        AnimatedVisibility(
+            visible = expandedMetric == TelemetryMetricType.AQI && isAqiAvailable,
+            enter = expandVertically() + fadeIn(),
+            exit = shrinkVertically() + fadeOut()
+        ) {
+            AqiGuidanceExpandedCard(
+                aqiValue = telemetry.aqiValue,
+                aqiCategory = telemetry.aqiCategory,
+                scaleLabel = aqiScalePrefix,
+                isEuropeanScale = isEuropeanAqi,
+                pm25 = telemetry.pm25,
+                dominantPollutant = telemetry.dominantPollutantLabel
             )
         }
 
@@ -439,9 +528,18 @@ private fun SolarHorizonFeatureCard(
                 )
             }
 
+            val remainingDaylightLabel = remember(telemetry.sunriseTime, telemetry.sunsetTime, telemetry.sunProgress, isDaytime) {
+                if (!isDaytime || isPolarDay || isPolarNight || isSunUnavailable) null
+                else formatRemainingDaylightLabel(
+                    sunriseTime = telemetry.sunriseTime,
+                    sunsetTime = telemetry.sunsetTime,
+                    sunProgress = telemetry.sunProgress
+                )
+            }
             val daylightStatus = when {
                 !statusOverride.isNullOrBlank() -> statusOverride
                 !isDaytime -> "Below horizon"
+                remainingDaylightLabel != null -> remainingDaylightLabel
                 telemetry.sunProgress < 0.18f -> "Morning golden hour"
                 telemetry.sunProgress > 0.82f -> "Evening golden hour"
                 telemetry.sunProgress in 0.42f..0.58f -> "Near solar noon"
@@ -1034,63 +1132,141 @@ private fun SolarHorizonArcGauge(
     Canvas(modifier = modifier) {
         val w = size.width
         val h = size.height
-        val horizonY = h * 0.72f
         val padX = w * 0.08f
         val arcStartX = padX
         val arcEndX = w - padX
         val spanW = arcEndX - arcStartX
-        val peakY = h * 0.12f
-
-        // Dashed nocturnal trajectory dipping below horizon at both ends
         val dashEffect = PathEffect.dashPathEffect(floatArrayOf(6f, 6f), 0f)
-        val leftTail = Path().apply {
-            moveTo(0f, h * 0.90f)
-            quadraticTo(arcStartX * 0.5f, h * 0.85f, arcStartX, horizonY)
-        }
-        val rightTail = Path().apply {
-            moveTo(arcEndX, horizonY)
-            quadraticTo(arcEndX + padX * 0.5f, h * 0.85f, w, h * 0.90f)
-        }
-        drawPath(
-            path = leftTail,
-            color = SkyTextMuted.copy(alpha = 0.35f),
-            style = Stroke(width = hairlinePx * 1.4f, pathEffect = dashEffect, cap = StrokeCap.Round)
-        )
-        drawPath(
-            path = rightTail,
-            color = SkyTextMuted.copy(alpha = 0.35f),
-            style = Stroke(width = hairlinePx * 1.4f, pathEffect = dashEffect, cap = StrokeCap.Round)
-        )
+        val t = sunProgress.coerceIn(0.06f, 0.94f)
+        val invT = 1f - t
+        val orbX = arcStartX + spanW * t
 
-        // Daylight arc curve
-        val arcPath = Path().apply {
-            moveTo(arcStartX, horizonY)
-            cubicTo(
-                arcStartX + spanW * 0.25f, peakY,
-                arcStartX + spanW * 0.75f, peakY,
-                arcEndX, horizonY
+        val horizonY: Float
+        val orbY: Float
+
+        if (isDaytime) {
+            horizonY = h * 0.72f
+            val peakY = h * 0.12f
+
+            // Dashed nocturnal trajectory dipping below horizon at both ends
+            val leftTail = Path().apply {
+                moveTo(0f, h * 0.90f)
+                quadraticTo(arcStartX * 0.5f, h * 0.85f, arcStartX, horizonY)
+            }
+            val rightTail = Path().apply {
+                moveTo(arcEndX, horizonY)
+                quadraticTo(arcEndX + padX * 0.5f, h * 0.85f, w, h * 0.90f)
+            }
+            drawPath(
+                path = leftTail,
+                color = SkyTextMuted.copy(alpha = 0.35f),
+                style = Stroke(width = hairlinePx * 1.4f, pathEffect = dashEffect, cap = StrokeCap.Round)
             )
-        }
+            drawPath(
+                path = rightTail,
+                color = SkyTextMuted.copy(alpha = 0.35f),
+                style = Stroke(width = hairlinePx * 1.4f, pathEffect = dashEffect, cap = StrokeCap.Round)
+            )
 
-        // Warm translucent sunlight fill inside the dome above the horizon
-        val domeFill = Path().apply {
-            addPath(arcPath)
-            lineTo(arcEndX, horizonY)
-            lineTo(arcStartX, horizonY)
-            close()
-        }
-        val domeTint = if (isDaytime) SunCoreGold else MoonPearlCore
-        drawPath(
-            path = domeFill,
-            brush = Brush.verticalGradient(
-                colors = listOf(
-                    domeTint.copy(alpha = if (isDaytime) 0.24f else 0.12f),
-                    Transparent
+            // Daylight arc curve above the horizon
+            val arcPath = Path().apply {
+                moveTo(arcStartX, horizonY)
+                cubicTo(
+                    arcStartX + spanW * 0.25f, peakY,
+                    arcStartX + spanW * 0.75f, peakY,
+                    arcEndX, horizonY
+                )
+            }
+            val domeFill = Path().apply {
+                addPath(arcPath)
+                lineTo(arcEndX, horizonY)
+                lineTo(arcStartX, horizonY)
+                close()
+            }
+            drawPath(
+                path = domeFill,
+                brush = Brush.verticalGradient(
+                    colors = listOf(SunCoreGold.copy(alpha = 0.24f), Transparent),
+                    startY = peakY,
+                    endY = horizonY
+                )
+            )
+            drawPath(
+                path = arcPath,
+                brush = Brush.horizontalGradient(
+                    colors = listOf(SunCoreDeepAmber.copy(alpha = 0.55f), SunCoreGold, SunCoreDeepAmber.copy(alpha = 0.55f)),
+                    startX = arcStartX,
+                    endX = arcEndX
                 ),
-                startY = peakY,
-                endY = horizonY
+                style = Stroke(width = strokePx, cap = StrokeCap.Round)
             )
-        )
+
+            orbY = (invT * invT * invT * horizonY) +
+                (3f * invT * invT * t * peakY) +
+                (3f * invT * t * t * peakY) +
+                (t * t * t * horizonY)
+        } else {
+            horizonY = h * 0.28f
+            val nadirY = h * 0.88f
+
+            // Dashed daytime shoulders rising faintly above the horizon at both ends
+            val leftTail = Path().apply {
+                moveTo(0f, h * 0.12f)
+                quadraticTo(arcStartX * 0.5f, h * 0.17f, arcStartX, horizonY)
+            }
+            val rightTail = Path().apply {
+                moveTo(arcEndX, horizonY)
+                quadraticTo(arcEndX + padX * 0.5f, h * 0.17f, w, h * 0.12f)
+            }
+            drawPath(
+                path = leftTail,
+                color = SkyTextMuted.copy(alpha = 0.30f),
+                style = Stroke(width = hairlinePx * 1.4f, pathEffect = dashEffect, cap = StrokeCap.Round)
+            )
+            drawPath(
+                path = rightTail,
+                color = SkyTextMuted.copy(alpha = 0.30f),
+                style = Stroke(width = hairlinePx * 1.4f, pathEffect = dashEffect, cap = StrokeCap.Round)
+            )
+
+            // Nocturnal arc dipping below the horizon
+            val nightArcPath = Path().apply {
+                moveTo(arcStartX, horizonY)
+                cubicTo(
+                    arcStartX + spanW * 0.25f, nadirY,
+                    arcStartX + spanW * 0.75f, nadirY,
+                    arcEndX, horizonY
+                )
+            }
+            val basinFill = Path().apply {
+                addPath(nightArcPath)
+                lineTo(arcEndX, horizonY)
+                lineTo(arcStartX, horizonY)
+                close()
+            }
+            drawPath(
+                path = basinFill,
+                brush = Brush.verticalGradient(
+                    colors = listOf(Transparent, MoonPearlCore.copy(alpha = 0.14f)),
+                    startY = horizonY,
+                    endY = nadirY
+                )
+            )
+            drawPath(
+                path = nightArcPath,
+                brush = Brush.horizontalGradient(
+                    colors = listOf(SkyTextMuted.copy(alpha = 0.45f), MoonPearlCore.copy(alpha = 0.75f), SkyTextMuted.copy(alpha = 0.45f)),
+                    startX = arcStartX,
+                    endX = arcEndX
+                ),
+                style = Stroke(width = strokePx, pathEffect = dashEffect, cap = StrokeCap.Round)
+            )
+
+            orbY = (invT * invT * invT * horizonY) +
+                (3f * invT * invT * t * nadirY) +
+                (3f * invT * t * t * nadirY) +
+                (t * t * t * horizonY)
+        }
 
         // Horizon baseline
         drawLine(
@@ -1102,29 +1278,10 @@ private fun SolarHorizonArcGauge(
             strokeWidth = hairlinePx * 1.2f
         )
 
-        val arcColors = if (isDaytime) {
-            listOf(SunCoreDeepAmber.copy(alpha = 0.55f), SunCoreGold, SunCoreDeepAmber.copy(alpha = 0.55f))
-        } else {
-            listOf(SkyTextMuted.copy(alpha = 0.45f), MoonPearlCore.copy(alpha = 0.75f), SkyTextMuted.copy(alpha = 0.45f))
-        }
-        drawPath(
-            path = arcPath,
-            brush = Brush.horizontalGradient(colors = arcColors, startX = arcStartX, endX = arcEndX),
-            style = Stroke(width = strokePx, cap = StrokeCap.Round)
-        )
-
         // Sunrise & sunset horizon anchor dots
         drawCircle(color = SunCoreGold.copy(alpha = 0.75f), radius = strokePx * 0.9f, center = Offset(arcStartX, horizonY))
         drawCircle(color = SunCoreDeepAmber.copy(alpha = 0.75f), radius = strokePx * 0.9f, center = Offset(arcEndX, horizonY))
 
-        // Radiant sun / moon orb positioned along exact cubic Bezier curve
-        val t = sunProgress.coerceIn(0.06f, 0.94f)
-        val invT = 1f - t
-        val orbX = arcStartX + spanW * t
-        val orbY = (invT * invT * invT * horizonY) +
-            (3f * invT * invT * t * peakY) +
-            (3f * invT * t * t * peakY) +
-            (t * t * t * horizonY)
         val orbColor = if (isDaytime) SunCoreGold else MoonPearlCore
 
         drawCircle(
@@ -1161,7 +1318,7 @@ private fun WindCompassGauge(
     val barHeightPx = with(density) { ComponentTokens.BentoGaugeStroke.toPx() }
 
     val angleDeg = remember(directionText, degrees) {
-        if (degrees > 0 || directionText.equals("N", ignoreCase = true)) {
+        if (degrees in 1..359 || (degrees == 0 && directionText.equals("N", ignoreCase = true))) {
             degrees - 90f
         } else {
             when (directionText.uppercase().trim()) {
@@ -1186,10 +1343,20 @@ private fun WindCompassGauge(
         }
     }
 
+    val labelPaint = remember {
+        android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            textAlign = android.graphics.Paint.Align.CENTER
+            isFakeBoldText = true
+        }
+    }
+    val northColorArgb = SunCoreGold.toArgb()
+    val cardinalColorArgb = SkyTextSecondary.copy(alpha = 0.85f).toArgb()
+
     Canvas(modifier = modifier) {
         val cy = size.height * 0.5f
-        val dialRadius = (size.height * 0.44f).coerceAtMost(size.width * 0.26f)
-        val dialCenter = Offset(dialRadius + strokePx * 1.5f, cy)
+        val dialRadius = (size.height * 0.36f).coerceAtMost(size.width * 0.24f)
+        val labelMargin = dialRadius * 0.34f
+        val dialCenter = Offset(dialRadius + labelMargin + strokePx, cy)
 
         // Subtle recessed dial face
         drawCircle(
@@ -1230,6 +1397,24 @@ private fun WindCompassGauge(
             )
         }
 
+        // Cardinal N/E/S/W labels placed cleanly outside the dial rim
+        labelPaint.textSize = (dialRadius * 0.28f).coerceAtLeast(14f)
+        val labelVerticalCenterOffset = -(labelPaint.ascent() + labelPaint.descent()) * 0.5f
+        val labelRadius = dialRadius + labelMargin * 0.55f
+        val cardinals = listOf(
+            "N" to -90.0,
+            "E" to 0.0,
+            "S" to 90.0,
+            "W" to 180.0
+        )
+        cardinals.forEach { (text, deg) ->
+            val radC = Math.toRadians(deg)
+            labelPaint.color = if (text == "N") northColorArgb else cardinalColorArgb
+            val lx = dialCenter.x + cos(radC).toFloat() * labelRadius
+            val ly = dialCenter.y + sin(radC).toFloat() * labelRadius + labelVerticalCenterOffset
+            drawContext.canvas.nativeCanvas.drawText(text, lx, ly, labelPaint)
+        }
+
         // Directional pointer shaft + crisp arrowhead
         val rad = Math.toRadians(angleDeg.toDouble())
         val cosA = cos(rad).toFloat()
@@ -1262,7 +1447,7 @@ private fun WindCompassGauge(
         drawCircle(color = PureWhite, radius = strokePx * 0.9f, center = dialCenter)
 
         // Speed intensity bar to the right of the compass
-        val trackStartX = dialCenter.x + dialRadius + strokePx * 4.5f
+        val trackStartX = dialCenter.x + dialRadius + labelMargin + strokePx * 2.5f
         val trackWidth = (size.width - trackStartX).coerceAtLeast(0f)
         val ratio = (speedKmH / 60f).coerceIn(0.10f, 1f)
 
@@ -1491,4 +1676,128 @@ fun DotMatrixGraph(
             )
         }
     }
+}
+
+@Composable
+private fun AqiGuidanceExpandedCard(
+    aqiValue: Int,
+    aqiCategory: String,
+    scaleLabel: String,
+    isEuropeanScale: Boolean,
+    pm25: Double,
+    dominantPollutant: String
+) {
+    val tierColor = if (isEuropeanScale) {
+        when {
+            aqiValue <= 20 -> UvLowGreen
+            aqiValue <= 40 -> UvModerateYellow
+            aqiValue <= 60 -> UvHighOrange
+            aqiValue <= 80 -> UvVeryHighRed
+            else -> UvExtremeViolet
+        }
+    } else {
+        when {
+            aqiValue <= 50 -> UvLowGreen
+            aqiValue <= 100 -> UvModerateYellow
+            aqiValue <= 150 -> UvHighOrange
+            aqiValue <= 200 -> UvVeryHighRed
+            else -> UvExtremeViolet
+        }
+    }
+    val guidanceText = if (isEuropeanScale) {
+        when {
+            aqiValue <= 20 -> "Clean air. Ideal conditions for outdoor exercise and open windows."
+            aqiValue <= 40 -> "Fair air quality for most people; sensitive individuals should monitor symptoms."
+            aqiValue <= 60 -> "Moderate pollution. Unusually sensitive groups should limit prolonged heavy exertion."
+            aqiValue <= 80 -> "Poor air quality. Cut back intense outdoor activity and keep rooms ventilated cautiously."
+            else -> "Very poor air quality. Avoid outdoor exertion and keep windows closed."
+        }
+    } else {
+        when {
+            aqiValue <= 50 -> "Good air quality. Ideal conditions for all outdoor activities."
+            aqiValue <= 100 -> "Moderate air quality. Sensitive people should limit prolonged outdoor exertion."
+            aqiValue <= 150 -> "Unhealthy for sensitive groups. Children, seniors, and anyone with respiratory sensitivity should reduce outdoor exertion."
+            aqiValue <= 200 -> "Unhealthy air. Everyone should cut back prolonged or heavy outdoor exertion."
+            else -> "Very unhealthy air. Avoid strenuous outdoor activity and keep indoor air filtered."
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .luminousGlass(
+                cornerRadius = CornerTokens.Large,
+                elevated = true,
+                accentBorderColor = tierColor.copy(alpha = 0.50f)
+            )
+            .padding(SpacingTokens.Base),
+        verticalArrangement = Arrangement.spacedBy(SpacingTokens.Small)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "AIR QUALITY GUIDANCE · $scaleLabel",
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.Bold,
+                color = tierColor
+            )
+            Text(
+                text = "$aqiValue · $aqiCategory",
+                style = MaterialTheme.typography.labelSmall,
+                color = SkyTextSecondary
+            )
+        }
+        Text(
+            text = guidanceText,
+            style = MaterialTheme.typography.bodyMedium,
+            color = SkyTextPrimary
+        )
+        val detailParts = buildList {
+            if (pm25 > 0.0) add("PM2.5: $pm25 µg/m³")
+            if (dominantPollutant.isNotBlank() && dominantPollutant != "Air sensor active") add(dominantPollutant)
+        }
+        if (detailParts.isNotEmpty()) {
+            Text(
+                text = detailParts.joinToString(" · "),
+                style = MaterialTheme.typography.labelSmall,
+                color = SkyTextMuted
+            )
+        }
+    }
+}
+
+private fun formatRemainingDaylightLabel(
+    sunriseTime: String,
+    sunsetTime: String,
+    sunProgress: Float
+): String? {
+    val riseMins = parseClockMinutes(sunriseTime) ?: return null
+    val setMins = parseClockMinutes(sunsetTime) ?: return null
+    val totalMins = if (setMins > riseMins) setMins - riseMins else (1440 - riseMins) + setMins
+    if (totalMins <= 0 || totalMins > 1440) return null
+    val remainingMins = ((1f - sunProgress.coerceIn(0f, 1f)) * totalMins).roundToInt()
+    if (remainingMins <= 0) return "Sunset soon"
+    val hours = remainingMins / 60
+    val mins = remainingMins % 60
+    return if (hours > 0) "${hours}h ${mins}m daylight left" else "${mins}m daylight left"
+}
+
+private fun parseClockMinutes(raw: String): Int? {
+    val clean = raw.trim().uppercase()
+    if (clean.isBlank() || clean == "—") return null
+    val isPm = clean.endsWith("PM")
+    val isAm = clean.endsWith("AM")
+    val digitsOnly = clean.removeSuffix("PM").removeSuffix("AM").trim()
+    val parts = digitsOnly.split(":")
+    if (parts.size != 2) return null
+    var hour = parts[0].trim().toIntOrNull() ?: return null
+    val minute = parts[1].trim().toIntOrNull() ?: return null
+    if (minute !in 0..59) return null
+    if (isPm && hour < 12) hour += 12
+    else if (isAm && hour == 12) hour = 0
+    if (hour !in 0..23) return null
+    return hour * 60 + minute
 }

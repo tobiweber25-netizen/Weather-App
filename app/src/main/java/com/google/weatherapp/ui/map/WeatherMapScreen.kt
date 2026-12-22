@@ -14,6 +14,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -25,28 +26,35 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.IntOffset
-import androidx.compose.ui.unit.IntSize
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.google.weatherapp.data.api.ApiClient
 import com.google.weatherapp.data.map.*
+import com.google.weatherapp.data.model.LiveSatelliteStormObservation
 import com.google.weatherapp.data.model.SavedLocation
 import com.google.weatherapp.data.model.SevereAlertInfo
 import com.google.weatherapp.data.model.SeverityRiskLevel
 import com.google.weatherapp.data.repository.WeatherMapper
 import com.google.weatherapp.theme.*
 import com.google.weatherapp.ui.components.luminousGlass
-import org.maplibre.android.geometry.LatLng
 import java.time.ZoneId
 import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.cos
 import kotlin.math.roundToInt
+import kotlin.math.sin
+import kotlin.math.sqrt
 
 /**
  * Immutable snapshot captured once when launching WeatherMapScreen so background
@@ -108,7 +116,8 @@ fun WeatherMapScreen(
             initialLongitude = initialLongitude,
             initialPlaceName = initialPlaceName,
             initialZoneId = initialZone,
-            initialPriorityPlaces = initialPriorityPlaces
+            initialPriorityPlaces = initialPriorityPlaces,
+            liveStormClient = ApiClient.eumetsatLiveStormClient
         )
     }
     DisposableEffect(controller) {
@@ -118,13 +127,14 @@ fun WeatherMapScreen(
     val uiState by controller.uiState.collectAsStateWithLifecycle()
     var cameraCommand by remember(launchConfig.sessionId) { mutableStateOf<MapCameraCommand?>(null) }
     var showCityJumpMenu by remember { mutableStateOf(false) }
-    var projector by remember(launchConfig.sessionId) { mutableStateOf<((LatLng) -> ProjectedScreenPoint?)?>(null) }
     var focusedAnchorLat by remember(launchConfig.sessionId) { mutableDoubleStateOf(initialLatitude) }
     var focusedAnchorLon by remember(launchConfig.sessionId) { mutableDoubleStateOf(initialLongitude) }
+    var focusedZoneId by remember(launchConfig.sessionId) { mutableStateOf(initialZone) }
+    var cameraBearing by remember(launchConfig.sessionId) { mutableDoubleStateOf(0.0) }
+    var showStormBanner by remember(launchConfig.sessionId) { mutableStateOf(false) }
     var isBasemapReady by remember(launchConfig.sessionId) { mutableStateOf(false) }
     var basemapError by remember(launchConfig.sessionId) { mutableStateOf<String?>(null) }
     var styleReloadToken by remember(launchConfig.sessionId) { mutableLongStateOf(0L) }
-    var containerSize by remember { mutableStateOf(IntSize.Zero) }
 
     LaunchedEffect(uiState.focusedPlaceName, focusedAnchorLat, focusedAnchorLon, gpsLocation, savedLocations) {
         val places = buildList {
@@ -141,147 +151,35 @@ fun WeatherMapScreen(
         controller.updatePriorityPlaces(places)
     }
 
-    val density = LocalDensity.current
+    val effectiveSatelliteObs = uiState.liveStormObservation ?: activeAlert?.liveSatellite
+    val hasAlertToSurface = (activeAlert != null &&
+        (activeAlert.riskLevel.ordinal >= SeverityRiskLevel.HIGH.ordinal ||
+            activeAlert.liveSatellite?.hasActiveStormOrLightning == true)) ||
+        effectiveSatelliteObs?.hasActiveStormOrLightning == true
 
     Box(
         modifier = modifier
             .fillMaxSize()
             .background(MapCanvasFallbackBg)
-            .onSizeChanged { containerSize = it }
     ) {
-        // 1. Full-bleed native GPU Fiord vector map + weather overlays + 60fps wind particles
+        // 1. Full-bleed native GPU Fiord vector map + native symbol/contour overlays + 60fps wind particles
         MapLibreWeatherCanvas(
             initialLatitude = initialLatitude,
             initialLongitude = initialLongitude,
+            focusedAnchorLat = focusedAnchorLat,
+            focusedAnchorLon = focusedAnchorLon,
             uiState = uiState,
             cameraCommand = cameraCommand,
             styleReloadToken = styleReloadToken,
             onViewportIdle = { bounds -> controller.onViewportIdle(bounds) },
             onMapTapped = { lat, lon -> controller.onMapTapped(lat, lon) },
-            onProjectionChanged = { proj -> projector = proj },
+            onCameraBearingChanged = { bearing -> cameraBearing = bearing },
             onBasemapReadyChanged = { ready -> isBasemapReady = ready },
             onBasemapErrorChanged = { err -> basemapError = err },
             modifier = Modifier.fillMaxSize()
         )
 
-        // 2. Projected Luminous Glass overlays (active city pin, Temp value pills, Pressure H/L centers, tapped reticle)
-        val currentProjector = projector
-        if (currentProjector != null) {
-            val showTempSpots = uiState.selectedLayer == WeatherMapLayer.TEMPERATURE && uiState.showTemperatureBadges
-            // Focus city subtle anchor badge (yields to named priority TemperatureSpotBadge when Temp badges are active)
-            if (!showTempSpots) {
-                val focusPt = currentProjector(LatLng(focusedAnchorLat, focusedAnchorLon))
-                if (focusPt != null && focusPt.visible) {
-                    MapCityDotMarker(
-                        xPx = focusPt.xPx,
-                        yPx = focusPt.yPx
-                    )
-                }
-            }
-
-            // Direct On-Map Temperature Value Badges with deterministic screen-space anti-collision
-            if (showTempSpots && uiState.temperatureSpots.isNotEmpty()) {
-                val minSepPx = with(density) { MapTokens.TempBadgeMinSeparation.toPx() }
-                val minSepSq = minSepPx * minSepPx
-                val topMarginPx = with(density) { MapTokens.TempBadgeEdgeMarginTop.toPx() }
-                val bottomMarginPx = with(density) { MapTokens.TempBadgeEdgeMarginBottom.toPx() }
-                val baseSideMarginPx = with(density) { MapTokens.TempBadgeEdgeMarginHorizontal.toPx() }
-                val baseRightRailMarginPx = with(density) {
-                    (MapTokens.LayerRailWidth + MapTokens.TempBadgeEdgeMarginHorizontal).toPx()
-                }
-                val regionalHalfWidthPx = with(density) { MapTokens.TempBadgeApproxHalfWidth.toPx() }
-                val priorityHalfWidthPx = with(density) { MapTokens.TempBadgePriorityApproxHalfWidth.toPx() }
-                val acceptedScreenPoints = mutableListOf<Pair<Float, Float>>()
-
-                uiState.temperatureSpots.forEach { spot ->
-                    val pt = currentProjector(LatLng(spot.latitude, spot.longitude))
-                    if (pt != null && pt.visible) {
-                        val isNamedCity = spot.isPriorityCity && !spot.placeLabel.isNullOrBlank()
-                        val extraHalfWidthPx = if (isNamedCity) {
-                            (priorityHalfWidthPx - regionalHalfWidthPx).coerceAtLeast(0f)
-                        } else {
-                            0f
-                        }
-                        val leftMarginPx = baseSideMarginPx + extraHalfWidthPx
-                        val rightMarginPx = baseRightRailMarginPx + extraHalfWidthPx
-                        val withinSafeHud = if (containerSize.width > 0 && containerSize.height > 0) {
-                            pt.xPx >= leftMarginPx &&
-                                pt.xPx <= (containerSize.width - rightMarginPx) &&
-                                pt.yPx >= topMarginPx &&
-                                pt.yPx <= (containerSize.height - bottomMarginPx)
-                        } else {
-                            true
-                        }
-                        if (withinSafeHud) {
-                            val collides = acceptedScreenPoints.any { (ax, ay) ->
-                                val dx = ax - pt.xPx
-                                val dy = ay - pt.yPx
-                                (dx * dx + dy * dy) < minSepSq
-                            }
-                            if (!collides) {
-                                acceptedScreenPoints.add(pt.xPx to pt.yPx)
-                                TemperatureSpotBadge(
-                                    spot = spot,
-                                    xPx = pt.xPx,
-                                    yPx = pt.yPx,
-                                    onClick = { controller.onMapTapped(spot.latitude, spot.longitude) }
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Real High / Low sea-level pressure centers on Pressure layer
-            if (uiState.selectedLayer == WeatherMapLayer.PRESSURE) {
-                uiState.pressureCenters.forEach { center ->
-                    val pt = currentProjector(LatLng(center.latitude, center.longitude))
-                    if (pt != null && pt.visible) {
-                        PressureCenterBadge(
-                            center = center,
-                            xPx = pt.xPx,
-                            yPx = pt.yPx
-                        )
-                    }
-                }
-            }
-
-            // Glowing tap-anywhere target reticle
-            val tapLat = uiState.tappedLat
-            val tapLon = uiState.tappedLon
-            if (tapLat != null && tapLon != null) {
-                val tapPt = currentProjector(LatLng(tapLat, tapLon))
-                if (tapPt != null && tapPt.visible) {
-                    val radiusPx = with(density) { MapTokens.ReticleOuterRadius.toPx() }
-                    Canvas(
-                        modifier = Modifier
-                            .offset {
-                                IntOffset(
-                                    (tapPt.xPx - radiusPx).roundToInt(),
-                                    (tapPt.yPx - radiusPx).roundToInt()
-                                )
-                            }
-                            .size(MapTokens.ReticleOuterRadius * 2)
-                    ) {
-                        val center = Offset(size.width * 0.5f, size.height * 0.5f)
-                        drawCircle(color = MapHudReticleGlow, radius = size.minDimension * 0.48f, center = center)
-                        drawCircle(
-                            color = MapHudReticleCore,
-                            radius = size.minDimension * 0.34f,
-                            center = center,
-                            style = Stroke(width = 2.5f)
-                        )
-                        drawCircle(
-                            color = SunCoreGold,
-                            radius = MapTokens.ReticleInnerRadius.toPx(),
-                            center = center
-                        )
-                    }
-                }
-            }
-        }
-
-        // 3. Top Floating Luminous Glass Header & Sub-Mode Chips
+        // 2. Top Floating Luminous Glass Header & Sub-Mode Chips
         Column(
             modifier = Modifier
                 .align(Alignment.TopCenter)
@@ -435,6 +333,7 @@ fun WeatherMapScreen(
                                         val z = WeatherMapper.parseZoneIdOrNull(loc.timezone)
                                         focusedAnchorLat = loc.latitude
                                         focusedAnchorLon = loc.longitude
+                                        focusedZoneId = z ?: initialZone
                                         controller.updateFocusLocation(loc.name, loc.latitude, loc.longitude, z)
                                         cameraCommand = MapCameraCommand(
                                             latitude = loc.latitude,
@@ -457,17 +356,20 @@ fun WeatherMapScreen(
                     onClick = { controller.toggleWindStreamlines() }
                 )
 
-                // Re-center on starting location
+                // Re-center on active focused location (keeps chosen city intact!)
                 MapCircularGlassButton(
                     icon = Icons.Default.MyLocation,
                     contentDescription = "Center map on active city",
                     onClick = {
-                        focusedAnchorLat = initialLatitude
-                        focusedAnchorLon = initialLongitude
-                        controller.updateFocusLocation(initialPlaceName, initialLatitude, initialLongitude, initialZone)
+                        controller.updateFocusLocation(
+                            uiState.focusedPlaceName,
+                            focusedAnchorLat,
+                            focusedAnchorLon,
+                            focusedZoneId
+                        )
                         cameraCommand = MapCameraCommand(
-                            latitude = initialLatitude,
-                            longitude = initialLongitude,
+                            latitude = focusedAnchorLat,
+                            longitude = focusedAnchorLon,
                             zoom = 6.2,
                             token = System.nanoTime()
                         )
@@ -475,7 +377,48 @@ fun WeatherMapScreen(
                 )
             }
 
-            // Contextual Sub-Mode Chips + Active Alert / Error Pill
+            // Auto-hiding North Compass Reset Pill when map is rotated
+            AnimatedVisibility(visible = abs(cameraBearing) >= 2.0, enter = fadeIn(), exit = fadeOut()) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(SpacingTokens.ExtraSmall),
+                    modifier = Modifier
+                        .defaultMinSize(minWidth = SpacingTokens.Jumbo, minHeight = SpacingTokens.Jumbo)
+                        .luminousGlass(
+                            cornerRadius = CornerTokens.Pill,
+                            accentBorderColor = GlassActiveBorderGold,
+                            overrideTopColor = MapHudElevatedTop,
+                            overrideBottomColor = MapHudElevatedBottom
+                        )
+                        .clickable {
+                            cameraCommand = MapCameraCommand(
+                                latitude = focusedAnchorLat,
+                                longitude = focusedAnchorLon,
+                                zoom = 6.2,
+                                token = System.nanoTime(),
+                                bearingOnly = true
+                            )
+                        }
+                        .padding(horizontal = SpacingTokens.Medium, vertical = SpacingTokens.ExtraSmall)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Navigation,
+                        contentDescription = "Reset map North",
+                        tint = SunCoreGold,
+                        modifier = Modifier
+                            .size(IconSizeTokens.Micro)
+                            .graphicsLayer { rotationZ = -cameraBearing.toFloat() }
+                    )
+                    Text(
+                        text = "N",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = SkyTextPrimary
+                    )
+                }
+            }
+
+            // Contextual Sub-Mode Chips + Active Alert Pill (visible on all layers)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -495,6 +438,15 @@ fun WeatherMapScreen(
                     }
 
                     WeatherMapLayer.STORMS -> {
+                        if (uiState.hourOffset <= 0) {
+                            MapSubModeChip(
+                                label = if (uiState.inEumetsatCoverage) "15m Loop" else "Radar Loop",
+                                icon = Icons.Default.History,
+                                selected = uiState.radarLoopEnabled,
+                                activeTint = RainDropCyan,
+                                onClick = { controller.toggleRadarLoop() }
+                            )
+                        }
                         val supportsLightning = (uiState.inEumetsatCoverage && uiState.hourOffset <= 0) ||
                             (uiState.inUsCoverage && uiState.hourOffset == 0)
                         if (supportsLightning) {
@@ -515,13 +467,17 @@ fun WeatherMapScreen(
                                 onClick = { controller.toggleStormEnergy() }
                             )
                         }
-                        if (activeAlert != null && activeAlert.riskLevel.ordinal >= SeverityRiskLevel.HIGH.ordinal) {
-                            MapAlertBadgeChip(alert = activeAlert)
-                        }
                     }
 
                     WeatherMapLayer.SATELLITE -> {
                         if (uiState.hourOffset <= 0 && uiState.inEumetsatCoverage) {
+                            MapSubModeChip(
+                                label = "15m Loop",
+                                icon = Icons.Default.History,
+                                selected = uiState.radarLoopEnabled,
+                                activeTint = RainDropCyan,
+                                onClick = { controller.toggleRadarLoop() }
+                            )
                             SatelliteMode.entries.forEach { mode ->
                                 MapSubModeChip(
                                     label = mode.label,
@@ -549,6 +505,69 @@ fun WeatherMapScreen(
 
                     WeatherMapLayer.PRESSURE -> Unit
                 }
+
+                if (hasAlertToSurface) {
+                    val chipTitle = effectiveSatelliteObs?.formatCompactSummary()
+                        ?: activeAlert?.title
+                        ?: "Storm Watch"
+                    MapAlertBadgeChip(
+                        title = chipTitle,
+                        onClick = {
+                            if (uiState.selectedLayer != WeatherMapLayer.STORMS) {
+                                controller.selectLayer(WeatherMapLayer.STORMS)
+                            }
+                            showStormBanner = !showStormBanner
+                        }
+                    )
+                }
+            }
+
+            // Expandable Storm Arrival Banner
+            AnimatedVisibility(visible = showStormBanner && hasAlertToSurface, enter = fadeIn(), exit = fadeOut()) {
+                val arrivalText = effectiveSatelliteObs?.formatCompactSummary()
+                    ?: activeAlert?.subtitle
+                    ?: activeAlert?.title
+                    ?: "Active storm cell nearby"
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(SpacingTokens.Small),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .luminousGlass(
+                            cornerRadius = CornerTokens.Medium,
+                            accentBorderColor = AlertSevereBorder,
+                            overrideTopColor = AlertSevereContainer,
+                            overrideBottomColor = MapHudSurfaceBottom
+                        )
+                        .padding(horizontal = SpacingTokens.Medium, vertical = SpacingTokens.Small)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Thunderstorm,
+                        contentDescription = null,
+                        tint = MapHudLightningAccent,
+                        modifier = Modifier.size(IconSizeTokens.Small)
+                    )
+                    Text(
+                        text = arrivalText,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = SkyTextPrimary,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(SpacingTokens.Jumbo)
+                            .clip(CircleShape)
+                            .clickable { showStormBanner = false }
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = "Dismiss storm summary",
+                            tint = SkyTextSecondary,
+                            modifier = Modifier.size(IconSizeTokens.Micro)
+                        )
+                    }
+                }
             }
 
             // Honest Error / Rate-Limit Banner (basemap OR weather grid — never hides failures)
@@ -567,7 +586,7 @@ fun WeatherMapScreen(
                                 overrideTopColor = AlertWarningContainer,
                                 overrideBottomColor = MapHudSurfaceBottom
                             )
-                            .padding(horizontal = SpacingTokens.Medium, vertical = SpacingTokens.Small)
+                            .padding(horizontal = SpacingTokens.Medium, vertical = SpacingTokens.ExtraSmall)
                     ) {
                         Text(
                             text = bannerMessage,
@@ -576,12 +595,10 @@ fun WeatherMapScreen(
                             modifier = Modifier.weight(1f)
                         )
                         Spacer(modifier = Modifier.width(SpacingTokens.Small))
-                        Text(
-                            text = "Retry",
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.Bold,
-                            color = SunCoreGold,
+                        Box(
+                            contentAlignment = Alignment.Center,
                             modifier = Modifier
+                                .defaultMinSize(minWidth = SpacingTokens.Jumbo, minHeight = SpacingTokens.Jumbo)
                                 .clip(RoundedCornerShape(CornerTokens.Pill))
                                 .clickable {
                                     if (basemapError != null || !isBasemapReady) {
@@ -589,19 +606,29 @@ fun WeatherMapScreen(
                                     }
                                     controller.retryFetch()
                                 }
-                                .padding(horizontal = SpacingTokens.Small, vertical = SpacingTokens.ExtraSmall)
-                        )
+                                .padding(horizontal = SpacingTokens.Small)
+                        ) {
+                            Text(
+                                text = "Retry",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = SunCoreGold
+                            )
+                        }
                     }
                 }
             }
         }
 
-        // 4. Right-Edge Vertical Frosted Layer Rail (Windy Ergonomics)
+        // 3. Right-Edge Vertical Frosted Layer Rail (Windy Ergonomics)
         Column(
             modifier = Modifier
                 .align(Alignment.CenterEnd)
+                .displayCutoutPadding()
+                .navigationBarsPadding()
                 .padding(end = SpacingTokens.Small)
                 .width(MapTokens.LayerRailWidth)
+                .verticalScroll(rememberScrollState())
                 .luminousGlass(
                     cornerRadius = CornerTokens.Large,
                     overrideTopColor = MapHudSurfaceTop,
@@ -621,7 +648,7 @@ fun WeatherMapScreen(
             }
         }
 
-        // 5. Bottom Stack: Tap-Anywhere Readout Card + Legend & 48h Playable Timeline Dock
+        // 4. Bottom Stack: Tap-Anywhere Readout Card + Legend & Playable Timeline Dock
         Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
@@ -639,6 +666,12 @@ fun WeatherMapScreen(
                 uiState.tappedReading?.let { reading ->
                     MapPointInspectorCard(
                         reading = reading,
+                        focusedLat = focusedAnchorLat,
+                        focusedLon = focusedAnchorLon,
+                        focusedPlaceName = uiState.focusedPlaceName,
+                        liveSatellite = effectiveSatelliteObs,
+                        hourlyTemps = uiState.tappedHourlyTemps,
+                        hourlyPrecip = uiState.tappedHourlyPrecip,
                         onDismiss = { controller.dismissTappedReading() },
                         modifier = Modifier.widthIn(max = MapTokens.InspectorMaxWidth)
                     )
@@ -649,7 +682,13 @@ fun WeatherMapScreen(
                 uiState = uiState,
                 onTogglePlay = { controller.togglePlayback() },
                 onScrubHour = { hour -> controller.setHourOffset(hour, fromUserScrub = true) },
-                onJumpNow = { controller.setHourOffset(0, fromUserScrub = true) }
+                onScrubLoopIndex = { idx -> controller.setRadarLoopIndex(idx, fromUserScrub = true) },
+                onJumpNow = {
+                    if (uiState.radarLoopEnabled) {
+                        controller.toggleRadarLoop()
+                    }
+                    controller.setHourOffset(0, fromUserScrub = true)
+                }
             )
         }
     }
@@ -691,66 +730,82 @@ private fun MapSubModeChip(
     activeTint: Color = SunCoreGold,
     onClick: () -> Unit
 ) {
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(SpacingTokens.ExtraSmall),
+    Box(
+        contentAlignment = Alignment.Center,
         modifier = Modifier
-            .height(MapTokens.SubModeChipHeight)
-            .luminousGlass(
-                cornerRadius = CornerTokens.Pill,
-                accentBorderColor = if (selected) activeTint.copy(alpha = 0.85f) else null,
-                overrideTopColor = if (selected) MapHudElevatedTop else MapHudSurfaceTop,
-                overrideBottomColor = if (selected) MapHudElevatedBottom else MapHudSurfaceBottom
-            )
+            .defaultMinSize(minHeight = SpacingTokens.Jumbo)
             .clickable(onClick = onClick)
-            .padding(horizontal = SpacingTokens.Medium)
     ) {
-        if (icon != null) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = if (selected) activeTint else SkyTextMuted,
-                modifier = Modifier.size(IconSizeTokens.Micro)
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(SpacingTokens.ExtraSmall),
+            modifier = Modifier
+                .height(MapTokens.SubModeChipHeight)
+                .luminousGlass(
+                    cornerRadius = CornerTokens.Pill,
+                    accentBorderColor = if (selected) activeTint.copy(alpha = 0.85f) else null,
+                    overrideTopColor = if (selected) MapHudElevatedTop else MapHudSurfaceTop,
+                    overrideBottomColor = if (selected) MapHudElevatedBottom else MapHudSurfaceBottom
+                )
+                .padding(horizontal = SpacingTokens.Medium)
+        ) {
+            if (icon != null) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = if (selected) activeTint else SkyTextMuted,
+                    modifier = Modifier.size(IconSizeTokens.Micro)
+                )
+            }
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                color = if (selected) SkyTextPrimary else SkyTextMuted
             )
         }
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelMedium,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-            color = if (selected) SkyTextPrimary else SkyTextMuted
-        )
     }
 }
 
 @Composable
-private fun MapAlertBadgeChip(alert: SevereAlertInfo) {
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(SpacingTokens.ExtraSmall),
+private fun MapAlertBadgeChip(
+    title: String,
+    onClick: () -> Unit
+) {
+    Box(
+        contentAlignment = Alignment.Center,
         modifier = Modifier
-            .height(MapTokens.SubModeChipHeight)
-            .luminousGlass(
-                cornerRadius = CornerTokens.Pill,
-                accentBorderColor = AlertSevereBorder,
-                overrideTopColor = AlertSevereContainer,
-                overrideBottomColor = MapHudSurfaceBottom
-            )
-            .padding(horizontal = SpacingTokens.Medium)
+            .defaultMinSize(minHeight = SpacingTokens.Jumbo)
+            .clickable(onClick = onClick)
     ) {
-        Icon(
-            imageVector = Icons.Default.Warning,
-            contentDescription = null,
-            tint = SunCoreGold,
-            modifier = Modifier.size(IconSizeTokens.Micro)
-        )
-        Text(
-            text = alert.title,
-            style = MaterialTheme.typography.labelSmall,
-            fontWeight = FontWeight.SemiBold,
-            color = AlertSevereOnContainer,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
-        )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(SpacingTokens.ExtraSmall),
+            modifier = Modifier
+                .height(MapTokens.SubModeChipHeight)
+                .luminousGlass(
+                    cornerRadius = CornerTokens.Pill,
+                    accentBorderColor = AlertSevereBorder,
+                    overrideTopColor = AlertSevereContainer,
+                    overrideBottomColor = MapHudSurfaceBottom
+                )
+                .padding(horizontal = SpacingTokens.Medium)
+        ) {
+            Icon(
+                imageVector = Icons.Default.Warning,
+                contentDescription = "View active storm warning on Storms layer",
+                tint = SunCoreGold,
+                modifier = Modifier.size(IconSizeTokens.Micro)
+            )
+            Text(
+                text = title,
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = AlertSevereOnContainer,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
     }
 }
 
@@ -809,17 +864,33 @@ private fun MapLayerRailItem(
 @Composable
 private fun MapPointInspectorCard(
     reading: MapPointReading,
+    focusedLat: Double,
+    focusedLon: Double,
+    focusedPlaceName: String,
+    liveSatellite: LiveSatelliteStormObservation?,
+    hourlyTemps: List<Pair<String, Double>>,
+    hourlyPrecip: List<Double>,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    var showForecastChart by remember(reading.latitude, reading.longitude) { mutableStateOf(false) }
     val coordLabel = String.format(
         Locale.US,
         "%.2f°%s, %.2f°%s",
-        kotlin.math.abs(reading.latitude),
+        abs(reading.latitude),
         if (reading.latitude >= 0) "N" else "S",
-        kotlin.math.abs(reading.longitude),
+        abs(reading.longitude),
         if (reading.longitude >= 0) "E" else "W"
     )
+    val distanceLabel = remember(reading.latitude, reading.longitude, focusedLat, focusedLon, focusedPlaceName) {
+        formatRelativeDistanceAndBearing(
+            fromLat = focusedLat,
+            fromLon = focusedLon,
+            toLat = reading.latitude,
+            toLon = reading.longitude,
+            placeName = focusedPlaceName
+        )
+    }
     Column(
         modifier = modifier
             .fillMaxWidth()
@@ -836,29 +907,41 @@ private fun MapPointInspectorCard(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Column {
+            Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = reading.placeLabel ?: coordLabel,
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.SemiBold,
-                    color = SkyTextPrimary
+                    color = SkyTextPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = "${reading.timeLabel} · Model Grid",
+                    text = if (distanceLabel != null) {
+                        "${reading.timeLabel} · $distanceLabel"
+                    } else {
+                        "${reading.timeLabel} · Model Grid"
+                    },
                     style = MaterialTheme.typography.labelSmall,
-                    color = SkyTextMuted
+                    color = SkyTextMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
-            Icon(
-                imageVector = Icons.Default.Close,
-                contentDescription = "Close location readout",
-                tint = SkyTextSecondary,
+            Box(
+                contentAlignment = Alignment.Center,
                 modifier = Modifier
-                    .size(IconSizeTokens.Medium)
+                    .size(SpacingTokens.Jumbo)
                     .clip(CircleShape)
                     .clickable(onClick = onDismiss)
-                    .padding(SpacingTokens.ExtraSmall)
-            )
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Close,
+                    contentDescription = "Close location readout",
+                    tint = SkyTextSecondary,
+                    modifier = Modifier.size(IconSizeTokens.Small)
+                )
+            }
         }
 
         Row(
@@ -886,24 +969,200 @@ private fun MapPointInspectorCard(
             )
         }
 
-        if (reading.capeJkg >= 150 || reading.isThunderstormCode) {
+        val satSummary = liveSatellite?.formatCompactSummary()
+        if (!satSummary.isNullOrBlank()) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(SpacingTokens.ExtraSmall)
             ) {
                 Icon(
-                    imageVector = Icons.Default.ElectricBolt,
+                    imageVector = Icons.Default.SatelliteAlt,
                     contentDescription = null,
-                    tint = MapHudLightningAccent,
+                    tint = RainDropCyan,
                     modifier = Modifier.size(IconSizeTokens.Micro)
                 )
                 Text(
-                    text = "Storm Energy: ${reading.capeJkg} J/kg · ${reading.capeTier.label}",
+                    text = satSummary,
                     style = MaterialTheme.typography.labelSmall,
-                    color = SkyTextSecondary
+                    color = SkyTextSecondary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
         }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            if (reading.capeJkg >= 150 || reading.isThunderstormCode) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(SpacingTokens.ExtraSmall),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.ElectricBolt,
+                        contentDescription = null,
+                        tint = MapHudLightningAccent,
+                        modifier = Modifier.size(IconSizeTokens.Micro)
+                    )
+                    Text(
+                        text = "Storm Energy: ${reading.capeJkg} J/kg · ${reading.capeTier.label}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = SkyTextSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            } else {
+                Spacer(modifier = Modifier.weight(1f))
+            }
+
+            if (hourlyTemps.size >= 4) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(SpacingTokens.Micro),
+                    modifier = Modifier
+                        .defaultMinSize(minHeight = SpacingTokens.Jumbo)
+                        .clip(RoundedCornerShape(CornerTokens.Pill))
+                        .clickable { showForecastChart = !showForecastChart }
+                        .padding(horizontal = SpacingTokens.Small)
+                ) {
+                    Text(
+                        text = "48h Forecast",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = SunCoreGold
+                    )
+                    Icon(
+                        imageVector = if (showForecastChart) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                        contentDescription = "Toggle 48-hour forecast sparkline",
+                        tint = SunCoreGold,
+                        modifier = Modifier.size(IconSizeTokens.Micro)
+                    )
+                }
+            }
+        }
+
+        AnimatedVisibility(visible = showForecastChart && hourlyTemps.size >= 4) {
+            PointInspectorSparkline(
+                hourlyTemps = hourlyTemps,
+                hourlyPrecip = hourlyPrecip
+            )
+        }
+    }
+}
+
+@Composable
+private fun PointInspectorSparkline(
+    hourlyTemps: List<Pair<String, Double>>,
+    hourlyPrecip: List<Double>
+) {
+    val temps = remember(hourlyTemps) { hourlyTemps.map { it.second.toFloat() } }
+    val minT = temps.minOrNull() ?: 0f
+    val maxT = temps.maxOrNull() ?: 1f
+    val maxRain = remember(hourlyPrecip) { hourlyPrecip.maxOrNull()?.toFloat()?.coerceAtLeast(1f) ?: 1f }
+    val density = LocalDensity.current
+    val strokePx = with(density) { BorderTokens.Thick.toPx() }
+
+    Column(
+        verticalArrangement = Arrangement.spacedBy(SpacingTokens.ExtraSmall),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(CornerTokens.Medium))
+            .background(MapHudSurfaceTop)
+            .padding(SpacingTokens.Small)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = String.format(Locale.US, "%.0f°..%.0f°C over 48h", minT, maxT),
+                style = MaterialTheme.typography.labelSmall,
+                color = SkyTextSecondary
+            )
+            val totalRain = hourlyPrecip.sum()
+            if (totalRain >= 0.2) {
+                Text(
+                    text = String.format(Locale.US, "%.1f mm rain", totalRain),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = RainDropCyan
+                )
+            }
+        }
+        Canvas(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(SpacingTokens.Jumbo)
+        ) {
+            if (temps.size < 2) return@Canvas
+            val w = size.width
+            val h = size.height
+            val span = (maxT - minT).coerceAtLeast(2f)
+            val barW = (w / temps.size.toFloat()).coerceAtLeast(2f)
+            for (i in hourlyPrecip.indices) {
+                val p = hourlyPrecip[i].toFloat()
+                if (p > 0.05f) {
+                    val bh = (p / maxRain).coerceIn(0.08f, 0.7f) * h
+                    drawRect(
+                        color = RainDropCyan.copy(alpha = 0.45f),
+                        topLeft = Offset(i * barW, h - bh),
+                        size = Size((barW * 0.75f).coerceAtLeast(1f), bh)
+                    )
+                }
+            }
+            val path = Path()
+            for (i in temps.indices) {
+                val x = (i.toFloat() / (temps.size - 1)) * w
+                val normY = ((temps[i] - minT) / span).coerceIn(0f, 1f)
+                val y = h * 0.85f - normY * (h * 0.70f)
+                if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
+            }
+            drawPath(
+                path = path,
+                color = SunCoreGold,
+                style = Stroke(width = strokePx, cap = StrokeCap.Round)
+            )
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(text = hourlyTemps.firstOrNull()?.first.orEmpty(), style = MaterialTheme.typography.labelSmall, color = SkyTextMuted)
+            Text(text = hourlyTemps.getOrNull(hourlyTemps.size / 2)?.first.orEmpty(), style = MaterialTheme.typography.labelSmall, color = SkyTextMuted)
+            Text(text = hourlyTemps.lastOrNull()?.first.orEmpty(), style = MaterialTheme.typography.labelSmall, color = SkyTextMuted)
+        }
+    }
+}
+
+private fun formatRelativeDistanceAndBearing(
+    fromLat: Double,
+    fromLon: Double,
+    toLat: Double,
+    toLon: Double,
+    placeName: String
+): String? {
+    val earthKm = 6371.0
+    val dLat = Math.toRadians(toLat - fromLat)
+    val dLon = Math.toRadians(toLon - fromLon)
+    val a = sin(dLat * 0.5) * sin(dLat * 0.5) +
+        cos(Math.toRadians(fromLat)) * cos(Math.toRadians(toLat)) *
+        sin(dLon * 0.5) * sin(dLon * 0.5)
+    val distKm = (2.0 * earthKm * atan2(sqrt(a), sqrt((1.0 - a).coerceAtLeast(0.0)))).roundToInt()
+    if (distKm <= 2) return null
+    val y = sin(dLon) * cos(Math.toRadians(toLat))
+    val x = cos(Math.toRadians(fromLat)) * sin(Math.toRadians(toLat)) -
+        sin(Math.toRadians(fromLat)) * cos(Math.toRadians(toLat)) * cos(dLon)
+    val bearing = ((Math.toDegrees(atan2(y, x)) % 360.0) + 360.0) % 360.0
+    val dirs = arrayOf("N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE", "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW")
+    val compass = dirs[((bearing + 11.25) / 22.5).toInt() % 16]
+    return if (placeName.isNotBlank()) {
+        "$distKm km $compass of $placeName"
+    } else {
+        "$distKm km $compass"
     }
 }
 
@@ -938,6 +1197,7 @@ private fun MapBottomTimelineDock(
     uiState: WeatherMapUiState,
     onTogglePlay: () -> Unit,
     onScrubHour: (Int) -> Unit,
+    onScrubLoopIndex: (Int) -> Unit,
     onJumpNow: () -> Unit
 ) {
     Column(
@@ -951,24 +1211,75 @@ private fun MapBottomTimelineDock(
             .padding(horizontal = SpacingTokens.Medium, vertical = SpacingTokens.Compact),
         verticalArrangement = Arrangement.spacedBy(SpacingTokens.Small)
     ) {
-        // 1. Active Layer Color Legend Bar (honestly reflects active satellite vs model palette)
-        val stops = uiState.tilePlan.legendStops ?: uiState.selectedLayer.legendStops
+        // 1. Active Layer Color Legend Bar (Lightning/CAPE separated cleanly from continuous rain gradient)
+        val rawStops = uiState.tilePlan.legendStops ?: uiState.selectedLayer.legendStops
+        val hasBolt = rawStops.any { it.label == "Bolt" }
+        val showCapeBadge = uiState.showStormEnergy ||
+            (uiState.selectedLayer == WeatherMapLayer.STORMS &&
+                uiState.tilePlan.stormFieldMode == StormFieldMode.PRECIPITATION_AND_CAPE)
+        val gradientStops = rawStops.filterNot { it.label == "Bolt" }
+        val barColors = if (gradientStops.size >= 2) {
+            gradientStops.map { it.color }
+        } else {
+            listOf(MapRainLight, MapRainExtreme)
+        }
+
         Column(verticalArrangement = Arrangement.spacedBy(SpacingTokens.Micro)) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(MapTokens.LegendBarHeight)
-                    .clip(RoundedCornerShape(CornerTokens.Pill))
-                    .background(
-                        brush = Brush.horizontalGradient(colors = stops.map { it.color })
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(SpacingTokens.Small)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(MapTokens.LegendBarHeight)
+                        .clip(RoundedCornerShape(CornerTokens.Pill))
+                        .background(brush = Brush.horizontalGradient(colors = barColors))
+                )
+                if (hasBolt) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(SpacingTokens.Micro),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(CornerTokens.Pill))
+                            .background(MapHudElevatedTop)
+                            .border(BorderTokens.Hairline, MapHudLightningAccent.copy(alpha = 0.6f), RoundedCornerShape(CornerTokens.Pill))
+                            .padding(horizontal = SpacingTokens.ExtraSmall, vertical = SpacingTokens.Micro)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.ElectricBolt,
+                            contentDescription = "Lightning",
+                            tint = MapHudLightningAccent,
+                            modifier = Modifier.size(IconSizeTokens.Micro)
+                        )
+                        Text(
+                            text = "Bolt",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = SkyTextPrimary
+                        )
+                    }
+                }
+                if (showCapeBadge) {
+                    Text(
+                        text = "CAPE",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MapCapeExtreme,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(CornerTokens.Pill))
+                            .background(MapHudElevatedTop)
+                            .border(BorderTokens.Hairline, MapCapeHigh.copy(alpha = 0.6f), RoundedCornerShape(CornerTokens.Pill))
+                            .padding(horizontal = SpacingTokens.ExtraSmall, vertical = SpacingTokens.Micro)
                     )
-            )
+                }
+            }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                stops.forEach { stop ->
+                gradientStops.forEach { stop ->
                     Text(
                         text = stop.label,
                         style = MaterialTheme.typography.labelSmall,
@@ -984,7 +1295,7 @@ private fun MapBottomTimelineDock(
             }
         }
 
-        // 2. Play/Pause + Timeline Scrubber + Live Jump
+        // 2. Play/Pause + Timeline Scrubber (or 15m Radar Loop) + Always-Visible Attribution
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -1017,171 +1328,82 @@ private fun MapBottomTimelineDock(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        text = uiState.timeLabel,
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        color = SkyTextPrimary
-                    )
-                    if (uiState.hourOffset != 0) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(SpacingTokens.ExtraSmall),
+                        modifier = Modifier.weight(1f)
+                    ) {
                         Text(
-                            text = "Now",
-                            style = MaterialTheme.typography.labelSmall,
+                            text = if (uiState.radarLoopEnabled) {
+                                uiState.radarLoopTimeLabel ?: uiState.timeLabel
+                            } else {
+                                uiState.timeLabel
+                            },
+                            style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.SemiBold,
-                            color = SunCoreGold,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(CornerTokens.Pill))
-                                .background(MapHudActiveChipFill)
-                                .clickable(onClick = onJumpNow)
-                                .padding(horizontal = SpacingTokens.Small, vertical = SpacingTokens.Micro)
-                        )
-                    } else {
-                        Text(
-                            text = uiState.tilePlan.attributionLabel,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = SkyTextMuted,
+                            color = SkyTextPrimary,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
+                        if (uiState.hourOffset != 0 || uiState.radarLoopEnabled) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .defaultMinSize(minWidth = SpacingTokens.Jumbo, minHeight = SpacingTokens.Large)
+                                    .clip(RoundedCornerShape(CornerTokens.Pill))
+                                    .background(MapHudActiveChipFill)
+                                    .clickable(onClick = onJumpNow)
+                                    .padding(horizontal = SpacingTokens.Small, vertical = SpacingTokens.Micro)
+                            ) {
+                                Text(
+                                    text = "Now",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = SunCoreGold
+                                )
+                            }
+                        }
                     }
+                    Text(
+                        text = uiState.tilePlan.attributionLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = SkyTextMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
 
-                Slider(
-                    value = uiState.hourOffset.toFloat(),
-                    onValueChange = { onScrubHour(it.roundToInt()) },
-                    valueRange = uiState.minHourOffset.toFloat()..uiState.maxHourOffset.toFloat(),
-                    colors = SliderDefaults.colors(
-                        thumbColor = SunCoreGold,
-                        activeTrackColor = PrimaryDark,
-                        inactiveTrackColor = GlassSegmentedTrackBg
-                    ),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(SpacingTokens.ExtraLarge)
-                )
+                if (uiState.radarLoopEnabled && uiState.radarLoopStepCount > 1) {
+                    Slider(
+                        value = uiState.radarLoopIndex.toFloat(),
+                        onValueChange = { onScrubLoopIndex(it.roundToInt()) },
+                        valueRange = 0f..(uiState.radarLoopStepCount - 1).toFloat(),
+                        steps = (uiState.radarLoopStepCount - 2).coerceAtLeast(0),
+                        colors = SliderDefaults.colors(
+                            thumbColor = RainDropCyan,
+                            activeTrackColor = RainDropCyan,
+                            inactiveTrackColor = GlassSegmentedTrackBg
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = SpacingTokens.ExtraLarge)
+                    )
+                } else {
+                    Slider(
+                        value = uiState.hourOffset.toFloat(),
+                        onValueChange = { onScrubHour(it.roundToInt()) },
+                        valueRange = uiState.minHourOffset.toFloat()..uiState.maxHourOffset.toFloat(),
+                        colors = SliderDefaults.colors(
+                            thumbColor = SunCoreGold,
+                            activeTrackColor = PrimaryDark,
+                            inactiveTrackColor = GlassSegmentedTrackBg
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = SpacingTokens.ExtraLarge)
+                    )
+                }
             }
         }
-    }
-}
-
-@Composable
-private fun MapCityDotMarker(xPx: Float, yPx: Float) {
-    val dotSize = SpacingTokens.Medium
-    val halfPx = with(LocalDensity.current) { (dotSize / 2).toPx() }
-    Box(
-        modifier = Modifier
-            .offset { IntOffset((xPx - halfPx).roundToInt(), (yPx - halfPx).roundToInt()) }
-            .size(dotSize)
-            .clip(CircleShape)
-            .background(SunCoreGold)
-            .border(BorderTokens.Thick, MapCanvasFallbackBg, CircleShape)
-    )
-}
-
-@Composable
-private fun PressureCenterBadge(
-    center: PressureCenterMarker,
-    xPx: Float,
-    yPx: Float
-) {
-    val halfPx = with(LocalDensity.current) { SpacingTokens.Large.toPx() }
-    val badgeColor = if (center.isHigh) MapPressureHighBadge else MapPressureLowBadge
-    Column(
-        horizontalAlignment = Alignment.CenterHorizontally,
-        modifier = Modifier
-            .offset { IntOffset((xPx - halfPx).roundToInt(), (yPx - halfPx).roundToInt()) }
-            .luminousGlass(
-                cornerRadius = CornerTokens.Small,
-                accentBorderColor = badgeColor.copy(alpha = 0.7f),
-                overrideTopColor = MapPinSavedCityBg,
-                overrideBottomColor = MapHudSurfaceBottom
-            )
-            .padding(horizontal = SpacingTokens.Small, vertical = SpacingTokens.Micro)
-    ) {
-        Text(
-            text = if (center.isHigh) "H" else "L",
-            style = MaterialTheme.typography.titleMedium,
-            fontWeight = FontWeight.Bold,
-            color = badgeColor
-        )
-        Text(
-            text = "${center.pressureHpa}",
-            style = MaterialTheme.typography.labelSmall,
-            color = SkyTextPrimary
-        )
-    }
-}
-
-@Composable
-private fun TemperatureSpotBadge(
-    spot: TemperatureSpotMarker,
-    xPx: Float,
-    yPx: Float,
-    onClick: () -> Unit
-) {
-    val density = LocalDensity.current
-    val isNamedCity = spot.isPriorityCity && !spot.placeLabel.isNullOrBlank()
-    var measuredWidthPx by remember(spot.placeLabel, spot.isPriorityCity) { mutableIntStateOf(0) }
-    var measuredHeightPx by remember(spot.placeLabel, spot.isPriorityCity) { mutableIntStateOf(0) }
-    val halfWidthPx = if (measuredWidthPx > 0) {
-        measuredWidthPx * 0.5f
-    } else {
-        with(density) {
-            (if (isNamedCity) MapTokens.TempBadgePriorityApproxHalfWidth else MapTokens.TempBadgeApproxHalfWidth).toPx()
-        }
-    }
-    val halfHeightPx = if (measuredHeightPx > 0) {
-        measuredHeightPx * 0.5f
-    } else {
-        with(density) { MapTokens.TempBadgeApproxHalfHeight.toPx() }
-    }
-    val thermalColor = Color(spot.colorArgb)
-    val labelText = if (isNamedCity) {
-        "${spot.placeLabel} · ${spot.temperatureC}°"
-    } else {
-        "${spot.temperatureC}°"
-    }
-
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(SpacingTokens.ExtraSmall),
-        modifier = Modifier
-            .onSizeChanged { size ->
-                measuredWidthPx = size.width
-                measuredHeightPx = size.height
-            }
-            .offset {
-                IntOffset(
-                    (xPx - halfWidthPx).roundToInt(),
-                    (yPx - halfHeightPx).roundToInt()
-                )
-            }
-            .luminousGlass(
-                cornerRadius = CornerTokens.Pill,
-                accentBorderColor = if (isNamedCity) GlassActiveBorderGold else thermalColor.copy(alpha = 0.72f),
-                overrideTopColor = if (isNamedCity) MapHudElevatedTop else MapPinSavedCityBg,
-                overrideBottomColor = MapHudSurfaceBottom
-            )
-            .clickable(onClick = onClick)
-            .padding(
-                horizontal = if (isNamedCity) SpacingTokens.Compact else SpacingTokens.Small,
-                vertical = SpacingTokens.ExtraSmall
-            )
-    ) {
-        Box(
-            modifier = Modifier
-                .size(MapTokens.TempBadgeColorDotSize)
-                .clip(CircleShape)
-                .background(thermalColor)
-                .border(BorderTokens.Hairline, MapCanvasFallbackBg, CircleShape)
-        )
-        Text(
-            text = labelText,
-            style = MaterialTheme.typography.labelMedium,
-            fontWeight = FontWeight.Bold,
-            color = SkyTextPrimary,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
-        )
     }
 }

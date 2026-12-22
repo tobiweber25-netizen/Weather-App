@@ -4,6 +4,8 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Path
+import android.os.PowerManager
+import android.provider.Settings
 import android.view.Choreographer
 import android.view.MotionEvent
 import android.view.View
@@ -11,6 +13,7 @@ import androidx.compose.ui.graphics.toArgb
 import com.google.weatherapp.data.map.WeatherFieldMath
 import com.google.weatherapp.data.map.WeatherGridComposite
 import com.google.weatherapp.data.map.WindMetricMode
+import com.google.weatherapp.theme.MapTokens
 import com.google.weatherapp.theme.MapWindParticleCalm
 import com.google.weatherapp.theme.MapWindParticleGale
 import com.google.weatherapp.theme.MapWindParticleStrong
@@ -149,7 +152,8 @@ class WindParticleOverlayView(context: Context) : View(context), Choreographer.F
     private val sampleOut = FloatArray(4)
     private val orderedX = FloatArray(trailCapacity + 1)
     private val orderedY = FloatArray(trailCapacity + 1)
-    private val tierPath = Path()
+    private val batchedPaths = Array(BATCH_COUNT) { Path() }
+    private val batchedHasData = BooleanArray(BATCH_COUNT)
 
     // Cached 9x9 screen-to-geographic lookup grid (updated on camera settle; zero JNI per frame!)
     private val warpN = 9
@@ -166,8 +170,10 @@ class WindParticleOverlayView(context: Context) : View(context), Choreographer.F
     private var streamlinesEnabled: Boolean = false
     private var isCameraMoving: Boolean = false
     private var subtleOverlayMode: Boolean = false
+    private var lifecycleActive: Boolean = true
     private var isRunning: Boolean = false
     private var lastFrameNanos: Long = 0L
+    private var lastStepNanos: Long = 0L
 
     private val particlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
@@ -207,7 +213,7 @@ class WindParticleOverlayView(context: Context) : View(context), Choreographer.F
             IntArray(0)
         }
 
-        if (!enabled) {
+        if (!enabled || isReducedMotionEnabled()) {
             stopLoop()
             clearAllTrails()
             invalidate()
@@ -219,15 +225,26 @@ class WindParticleOverlayView(context: Context) : View(context), Choreographer.F
         maybeStartLoop()
     }
 
+    fun setLifecycleActive(active: Boolean) {
+        if (lifecycleActive == active) return
+        lifecycleActive = active
+        if (!active) {
+            stopLoop()
+        } else {
+            maybeStartLoop()
+        }
+    }
+
     fun setCameraMoving(moving: Boolean) {
         if (this.isCameraMoving == moving) return
         this.isCameraMoving = moving
         if (moving) {
-            lastFrameNanos = 0L
+            stopLoop()
             clearAllTrails()
             invalidate()
         } else if (streamlinesEnabled && hasWarpCalibration) {
             lastFrameNanos = 0L
+            lastStepNanos = 0L
             respawnAllParticles()
             maybeStartLoop()
         }
@@ -274,6 +291,7 @@ class WindParticleOverlayView(context: Context) : View(context), Choreographer.F
         super.onSizeChanged(w, h, oldw, oldh)
         if (w != oldw || h != oldh) {
             hasWarpCalibration = false
+            stopLoop()
         }
         if (w > 0 && h > 0) {
             respawnAllParticles()
@@ -290,30 +308,67 @@ class WindParticleOverlayView(context: Context) : View(context), Choreographer.F
         super.onDetachedFromWindow()
     }
 
-    override fun doFrame(frameTimeNanos: Long) {
-        if (!isRunning) return
-        if (streamlinesEnabled && !isCameraMoving && hasWarpCalibration && gridComposite != null && width > 1 && height > 1) {
-            if (lastFrameNanos != 0L) {
-                val dtSec = WindParticleMath.clampDeltaSeconds(frameTimeNanos - lastFrameNanos)
-                if (dtSec > 0f) {
-                    stepParticles(dtSec)
-                    invalidate()
-                }
-            }
-            lastFrameNanos = frameTimeNanos
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(visibility)
+        if (visibility != VISIBLE) {
+            stopLoop()
         } else {
-            lastFrameNanos = 0L
+            maybeStartLoop()
+        }
+    }
+
+    override fun onVisibilityChanged(changedView: View, visibility: Int) {
+        super.onVisibilityChanged(changedView, visibility)
+        if (visibility != VISIBLE) {
+            stopLoop()
+        } else {
+            maybeStartLoop()
+        }
+    }
+
+    override fun doFrame(frameTimeNanos: Long) {
+        if (!isRunning || !canRunLoop()) {
+            if (isReducedMotionEnabled()) {
+                clearAllTrails()
+                invalidate()
+            }
+            stopLoop()
+            return
+        }
+        val batterySaver = isBatterySaverEnabled()
+        val minIntervalNanos = if (batterySaver) {
+            MIN_FRAME_INTERVAL_NANOS_30FPS
+        } else {
+            MIN_FRAME_INTERVAL_NANOS_60FPS
+        }
+        if (lastStepNanos == 0L) {
+            lastStepNanos = frameTimeNanos
+            lastFrameNanos = frameTimeNanos
+        } else if (frameTimeNanos - lastStepNanos >= minIntervalNanos) {
+            val dtSec = WindParticleMath.clampDeltaSeconds(frameTimeNanos - lastStepNanos)
+            lastStepNanos = frameTimeNanos
+            lastFrameNanos = frameTimeNanos
+            if (dtSec > 0f) {
+                stepParticles(dtSec, batterySaver)
+                invalidate()
+            }
         }
         Choreographer.getInstance().postFrameCallback(this)
     }
 
     override fun onDraw(canvas: Canvas) {
-        if (!streamlinesEnabled || isCameraMoving || !hasWarpCalibration || gridComposite == null) return
-        val activeCount = if (subtleOverlayMode) subtleParticleCount else maxParticles
+        if (!streamlinesEnabled || isCameraMoving || !hasWarpCalibration || gridComposite == null || isReducedMotionEnabled()) return
+        val baseCount = if (subtleOverlayMode) subtleParticleCount else maxParticles
+        val activeCount = if (isBatterySaverEnabled()) (baseCount / 2).coerceAtLeast(1) else baseCount
         val density = resources.displayMetrics.density
-        val minStroke = 1.05f * density
-        val maxStroke = 1.95f * density
+        val minStroke = MapTokens.WindParticleStrokeMin.value * density
+        val maxStroke = MapTokens.WindParticleStrokeMax.value * density
         val modeAlphaScale = if (subtleOverlayMode) 0.62f else 0.94f
+
+        for (b in 0 until BATCH_COUNT) {
+            batchedPaths[b].rewind()
+            batchedHasData[b] = false
+        }
 
         for (i in 0 until activeCount) {
             val count = trailCount[i]
@@ -335,7 +390,7 @@ class WindParticleOverlayView(context: Context) : View(context), Choreographer.F
                 orderedY[totalPts] = trailY[baseSlot + slot]
                 totalPts++
             }
-            // Append live sub-frame head position for butter-smooth 120Hz motion
+            // Append live sub-frame head position for butter-smooth motion
             orderedX[totalPts] = px[i]
             orderedY[totalPts] = py[i]
             totalPts++
@@ -350,42 +405,92 @@ class WindParticleOverlayView(context: Context) : View(context), Choreographer.F
             val segCount = totalPts - 1
             if (segCount <= 0) continue
 
-            val baseColor = when {
-                speed >= 62f -> galeColor
-                speed >= 32f -> strongColor
-                else -> calmColor
+            val colorBucket = when {
+                speed >= 62f -> 2
+                speed >= 32f -> 1
+                else -> 0
             }
-            val rgb = baseColor and 0x00FFFFFF
-            val baseAlpha = (baseColor ushr 24) * envelope * modeAlphaScale *
-                (0.55f + (speed / 60f).coerceIn(0f, 0.45f))
-            val headStroke = minStroke + ((speed / 75f).coerceIn(0f, 1f) * (maxStroke - minStroke))
+            val alphaBand = if (envelope < 0.65f) 0 else 1
 
-            // Draw streamline in 4 tapered continuous Path tiers (zero vertex cap double-blending)
-            for (tier in 0 until 4) {
-                val startSeg = (tier * segCount) / 4
-                val endSeg = ((tier + 1) * segCount) / 4
+            // Batch streamline geometry by (colorBucket, trailTier, alphaBand) -> <= 24 drawPath calls/frame
+            for (tier in 0 until TRAIL_TIERS) {
+                val startSeg = (tier * segCount) / TRAIL_TIERS
+                val endSeg = ((tier + 1) * segCount) / TRAIL_TIERS
                 if (endSeg <= startSeg) continue
 
-                val tierAlpha = (baseAlpha * TIER_ALPHA_WEIGHTS[tier]).toInt().coerceIn(0, 255)
-                if (tierAlpha < 6) continue
-
-                tierPath.rewind()
-                tierPath.moveTo(orderedX[startSeg], orderedY[startSeg])
+                val bucketIdx = ((colorBucket * TRAIL_TIERS) + tier) * ALPHA_BANDS + alphaBand
+                val path = batchedPaths[bucketIdx]
+                path.moveTo(orderedX[startSeg], orderedY[startSeg])
                 for (s in (startSeg + 1)..endSeg) {
-                    tierPath.lineTo(orderedX[s], orderedY[s])
+                    path.lineTo(orderedX[s], orderedY[s])
                 }
-                particlePaint.strokeCap = if (tier == 3) Paint.Cap.ROUND else Paint.Cap.BUTT
-                particlePaint.color = (tierAlpha shl 24) or rgb
+                batchedHasData[bucketIdx] = true
+            }
+        }
+
+        val colorValues = intArrayOf(calmColor, strongColor, galeColor)
+        val bucketSpeedNorms = floatArrayOf(0.25f, 0.60f, 0.95f)
+        val alphaBandWeights = floatArrayOf(0.45f, 0.90f)
+        for (colorBucket in 0 until COLOR_BUCKETS) {
+            val baseColor = colorValues[colorBucket]
+            val rgb = baseColor and 0x00FFFFFF
+            val baseAlphaMax = baseColor ushr 24
+            val headStroke = minStroke + bucketSpeedNorms[colorBucket] * (maxStroke - minStroke)
+            val speedAlphaBoost = 0.55f + bucketSpeedNorms[colorBucket] * 0.45f
+            for (tier in 0 until TRAIL_TIERS) {
+                particlePaint.strokeCap = if (tier == TRAIL_TIERS - 1) Paint.Cap.ROUND else Paint.Cap.BUTT
                 particlePaint.strokeWidth = headStroke * TIER_STROKE_WEIGHTS[tier]
-                canvas.drawPath(tierPath, particlePaint)
+                for (alphaBand in 0 until ALPHA_BANDS) {
+                    val bucketIdx = ((colorBucket * TRAIL_TIERS) + tier) * ALPHA_BANDS + alphaBand
+                    if (!batchedHasData[bucketIdx]) continue
+                    val tierAlpha = (
+                        baseAlphaMax *
+                            alphaBandWeights[alphaBand] *
+                            modeAlphaScale *
+                            speedAlphaBoost *
+                            TIER_ALPHA_WEIGHTS[tier]
+                        ).toInt().coerceIn(0, 255)
+                    if (tierAlpha < 6) continue
+                    particlePaint.color = (tierAlpha shl 24) or rgb
+                    canvas.drawPath(batchedPaths[bucketIdx], particlePaint)
+                }
             }
         }
     }
 
+    private fun isReducedMotionEnabled(): Boolean = try {
+        Settings.Global.getFloat(
+            context.contentResolver,
+            Settings.Global.ANIMATOR_DURATION_SCALE,
+            1f
+        ) == 0f
+    } catch (_: Throwable) {
+        false
+    }
+
+    private fun isBatterySaverEnabled(): Boolean = try {
+        (context.getSystemService(Context.POWER_SERVICE) as? PowerManager)?.isPowerSaveMode == true
+    } catch (_: Throwable) {
+        false
+    }
+
+    private fun canRunLoop(): Boolean =
+        isAttachedToWindow &&
+            windowVisibility == VISIBLE &&
+            isShown &&
+            lifecycleActive &&
+            streamlinesEnabled &&
+            !isCameraMoving &&
+            hasWarpCalibration &&
+            gridComposite != null &&
+            width > 1 &&
+            height > 1 &&
+            !isReducedMotionEnabled()
+
     private fun maybeStartLoop() {
-        if (isRunning || !isAttachedToWindow) return
-        if (!streamlinesEnabled) return
+        if (isRunning || !canRunLoop()) return
         lastFrameNanos = 0L
+        lastStepNanos = 0L
         isRunning = true
         Choreographer.getInstance().postFrameCallback(this)
     }
@@ -394,6 +499,7 @@ class WindParticleOverlayView(context: Context) : View(context), Choreographer.F
         if (!isRunning) return
         isRunning = false
         lastFrameNanos = 0L
+        lastStepNanos = 0L
         Choreographer.getInstance().removeFrameCallback(this)
     }
 
@@ -460,13 +566,14 @@ class WindParticleOverlayView(context: Context) : View(context), Choreographer.F
         }
     }
 
-    private fun stepParticles(dtSec: Float) {
+    private fun stepParticles(dtSec: Float, batterySaver: Boolean = isBatterySaverEnabled()) {
         val composite = gridComposite ?: return
         val base = composite.baseGrid
         if (base.hourCount <= 0 || base.rows < 2 || base.cols < 2 || width <= 1 || height <= 1) return
 
         val safeHour = hourIndex.coerceIn(0, base.hourCount - 1)
-        val activeCount = if (subtleOverlayMode) subtleParticleCount else maxParticles
+        val baseCount = if (subtleOverlayMode) subtleParticleCount else maxParticles
+        val activeCount = if (batterySaver) (baseCount / 2).coerceAtLeast(1) else baseCount
         val cosBear = cos(mapBearingRad).toFloat()
         val sinBear = sin(mapBearingRad).toFloat()
         val density = resources.displayMetrics.density
@@ -562,6 +669,12 @@ class WindParticleOverlayView(context: Context) : View(context), Choreographer.F
     }
 
     companion object {
+        private const val COLOR_BUCKETS = 3
+        private const val TRAIL_TIERS = 4
+        private const val ALPHA_BANDS = 2
+        private const val BATCH_COUNT = COLOR_BUCKETS * TRAIL_TIERS * ALPHA_BANDS
+        private const val MIN_FRAME_INTERVAL_NANOS_60FPS = 15_500_000L
+        private const val MIN_FRAME_INTERVAL_NANOS_30FPS = 32_500_000L
         private val TIER_ALPHA_WEIGHTS = floatArrayOf(0.16f, 0.38f, 0.68f, 1.00f)
         private val TIER_STROKE_WEIGHTS = floatArrayOf(0.50f, 0.70f, 0.88f, 1.00f)
     }

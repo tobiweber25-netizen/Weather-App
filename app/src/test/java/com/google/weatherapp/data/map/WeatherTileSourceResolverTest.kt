@@ -441,4 +441,75 @@ class WeatherTileSourceResolverTest {
         assertEquals(2.2, largeCityPaint.get("text-halo-width").asDouble, 0.01)
         assertEquals(0.4, largeCityPaint.get("text-halo-blur").asDouble, 0.01)
     }
+
+    @Test
+    fun rainViewerNowcastFramesAndEumetsat15mLoopAndAlignedLegendsWorkCleanly() {
+        val jsonWithNowcast = """
+            {
+              "version": "2.0",
+              "host": "https://tilecache.rainviewer.com",
+              "radar": {
+                "past": [
+                  {"time": 1795434600, "path": "/v2/radar/past_20m"},
+                  {"time": 1795435200, "path": "/v2/radar/past_10m"},
+                  {"time": 1795435800, "path": "/v2/radar/latest"}
+                ],
+                "nowcast": [
+                  {"time": 1795436400, "path": "/v2/radar/fc_10m"},
+                  {"time": 1795437000, "path": "/v2/radar/fc_20m"}
+                ]
+              }
+            }
+        """.trimIndent()
+        val frames = WeatherTileSourceResolver.parseRainViewerFrames(jsonWithNowcast)
+        assertEquals(5, frames.size)
+        assertEquals(3, frames.count { !it.isNowcast })
+        assertEquals(2, frames.count { it.isNowcast })
+
+        val now = Instant.ofEpochSecond(1795436160L) // +6m after latest past frame
+        // Legacy single-frame selector picks latest non-nowcast frame
+        assertEquals("/v2/radar/latest", WeatherTileSourceResolver.selectRainViewerFrame(frames, 0, now)?.path)
+
+        val loopFrames = WeatherTileSourceResolver.selectRainViewerLoopFrames(frames)
+        assertEquals(5, loopFrames.size)
+        val (nowcastPlan, nowcastLabel) = WeatherTileSourceResolver.resolveRadarLoop(
+            layer = WeatherMapLayer.STORMS,
+            centerLat = 39.73,
+            centerLon = -104.99,
+            loopIndex = 4,
+            rainViewerFrames = frames,
+            nowUtc = now
+        )
+        assertTrue(nowcastPlan.rasterLayers.first().urlTemplate.contains("/v2/radar/fc_20m/512/"))
+        assertTrue(nowcastLabel.contains("Nowcast"))
+
+        // EUMETSAT 15m loop timestamp snaps down to 15-minute PT15M intervals
+        val anchoredNow = Instant.parse("2026-11-23T08:37:12Z")
+        assertEquals("2026-11-23T08:00:00Z", WeatherTileSourceResolver.buildEumetsatMinuteTimeParam(-30, anchoredNow))
+        assertEquals("2026-11-23T08:15:00Z", WeatherTileSourceResolver.buildEumetsatMinuteTimeParam(-15, anchoredNow))
+        assertNull(WeatherTileSourceResolver.buildEumetsatMinuteTimeParam(0, anchoredNow))
+
+        // Infrared satellite includes dedicated Warm..Storm Top IR legend
+        val irPlan = WeatherTileSourceResolver.resolve(
+            layer = WeatherMapLayer.SATELLITE,
+            centerLat = -26.20,
+            centerLon = 28.04,
+            hourOffset = 0,
+            satelliteMode = SatelliteMode.INFRARED,
+            nowUtc = anchoredNow
+        )
+        assertNotNull(irPlan.legendStops)
+        assertEquals("Warm", irPlan.legendStops!!.first().label)
+        assertEquals("Storm Top", irPlan.legendStops!!.last().label)
+
+        // Model forecast precipitation legend aligns 1:1 with PRECIP_COLOR_STOPS (0.1..32+)
+        val modelForecast = WeatherTileSourceResolver.resolve(
+            layer = WeatherMapLayer.STORMS,
+            centerLat = -33.92,
+            centerLon = 18.42,
+            hourOffset = 3,
+            nowUtc = anchoredNow
+        )
+        assertEquals(listOf("0.1", "1.2", "5", "14", "32+"), modelForecast.legendStops!!.map { it.label })
+    }
 }

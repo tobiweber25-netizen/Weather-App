@@ -71,7 +71,7 @@ jobs:
           GITHUB_REPO: ${{ github.repository }}
         run: |
           python3 - << 'EOF'
-          import json, os, re, subprocess
+          import hashlib, json, os, re, subprocess
 
           tag = os.environ["TAG_NAME"].strip()
           title = os.environ.get("RELEASE_TITLE", "").strip() or tag
@@ -87,6 +87,11 @@ jobs:
 
           apk_file = "release-artifacts/weather-app-release.apk"
           apk_size = os.path.getsize(apk_file)
+          sha256_hash = hashlib.sha256()
+          with open(apk_file, "rb") as af:
+              for chunk in iter(lambda: af.read(65536), b""):
+                  sha256_hash.update(chunk)
+          apk_sha256 = sha256_hash.hexdigest()
 
           try:
               prev_tag = subprocess.check_output(
@@ -114,6 +119,7 @@ jobs:
               "release_notes": notes,
               "apk_name": "weather-app-release.apk",
               "apk_size": apk_size,
+              "sha256": apk_sha256,
               "download_url": f"https://github.com/{repo}/releases/download/{tag}/weather-app-release.apk",
           }
 

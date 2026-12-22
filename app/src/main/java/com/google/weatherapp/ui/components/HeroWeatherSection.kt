@@ -4,6 +4,8 @@ import androidx.compose.animation.*
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -28,11 +30,15 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import com.google.weatherapp.data.local.OfflineForecastProjector
 import com.google.weatherapp.data.model.BentoTelemetry
+import com.google.weatherapp.data.model.EnsembleDispersion
 import com.google.weatherapp.data.model.HeroWeather
 import com.google.weatherapp.data.model.HourlyItem
 import com.google.weatherapp.data.model.PrecipitationNowcast
@@ -44,8 +50,6 @@ import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
-
-private val sharedAiService = AiWeatherStoryService()
 
 @Composable
 fun HeroWeatherSection(
@@ -61,13 +65,16 @@ fun HeroWeatherSection(
     activePageIndex: Int = 0,
     onSelectPageIndex: ((Int) -> Unit)? = null,
     onLocationClick: (() -> Unit)? = null,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    storyText: String? = null,
+    ensemble: EnsembleDispersion? = null,
+    isActivePage: Boolean = true
 ) {
     val activeEffect = remember(hero) { com.google.weatherapp.ui.resolveActiveEffect(hero) }
     val partlyCloudy = remember(hero.conditionText) { isPartlyCloudyCondition(hero.conditionText) }
 
-    // Live ticking clock for remote locations (updates every 30s cleanly)
-    val remoteLocalTimeText by produceState<String?>(initialValue = null, key1 = locationTimezone, key2 = isCurrentGps) {
+    // Live ticking clock for remote locations (runs only while this page is active)
+    val remoteLocalTimeText by produceState<String?>(initialValue = null, key1 = locationTimezone, key2 = isCurrentGps, key3 = isActivePage) {
         if (locationTimezone.isNullOrBlank()) {
             value = null
             return@produceState
@@ -93,6 +100,7 @@ fun HeroWeatherSection(
             } else {
                 null
             }
+            if (!isActivePage) break
             delay(30_000L)
         }
     }
@@ -190,13 +198,15 @@ fun HeroWeatherSection(
                     ) {
                         for (idx in 0 until pageCount) {
                             val isActive = idx == activePageIndex
+                            val dotDescription = if (idx == 0) "Current Location" else "Saved location $idx"
                             Box(
                                 contentAlignment = Alignment.Center,
                                 modifier = Modifier
                                     .defaultMinSize(
                                         minWidth = ComponentTokens.PageIndicatorTouchWidth,
-                                        minHeight = ComponentTokens.PageIndicatorTouchHeight
+                                        minHeight = SpacingTokens.Jumbo
                                     )
+                                    .semantics { contentDescription = dotDescription }
                                     .clip(RoundedCornerShape(CornerTokens.Pill))
                                     .then(
                                         if (onSelectPageIndex != null) Modifier.clickable { onSelectPageIndex(idx) }
@@ -294,7 +304,7 @@ fun HeroWeatherSection(
 
             Spacer(modifier = Modifier.height(SpacingTokens.Small))
 
-            // 4. High / Low & Feels Like Summary Row (Tabular Numerals)
+            // 4. High / Low & Feels Like Summary Row + Reason & Ensemble Confidence Chip
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(SpacingTokens.Medium)
@@ -316,6 +326,58 @@ fun HeroWeatherSection(
                     style = MaterialTheme.typography.titleMedium,
                     color = SkyTextSecondary
                 )
+            }
+
+            val resolvedFeelsLikeReason = remember(hero.feelsLikeReason, telemetry?.feelsLikeReason) {
+                hero.feelsLikeReason.ifBlank { telemetry?.feelsLikeReason.orEmpty() }.trim()
+            }
+            if (resolvedFeelsLikeReason.isNotBlank()) {
+                Spacer(modifier = Modifier.height(SpacingTokens.Micro))
+                Text(
+                    text = resolvedFeelsLikeReason,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = SkyTextSecondary,
+                    textAlign = TextAlign.Center,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            if (ensemble != null) {
+                var showEnsembleDetails by remember { mutableStateOf(false) }
+                Spacer(modifier = Modifier.height(SpacingTokens.Small))
+                val rangeLabel = "${ensemble.confidencePercent}% consensus · ${ensemble.p10Temp}°–${ensemble.p90Temp}°"
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(SpacingTokens.ExtraSmall)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(SpacingTokens.ExtraSmall),
+                        modifier = Modifier
+                            .defaultMinSize(minHeight = SpacingTokens.Jumbo)
+                            .clip(RoundedCornerShape(CornerTokens.Pill))
+                            .background(GlassPillHighlight)
+                            .clickable { showEnsembleDetails = !showEnsembleDetails }
+                            .padding(horizontal = SpacingTokens.Medium, vertical = SpacingTokens.Small)
+                    ) {
+                        Text(
+                            text = rangeLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = SkyTextPrimary
+                        )
+                    }
+                    AnimatedVisibility(visible = showEnsembleDetails) {
+                        Text(
+                            text = "${ensemble.confidenceTier} (${ensemble.modelAgreementSummary}) · P10 ${ensemble.p10Temp}° / P90 ${ensemble.p90Temp}°",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = SkyTextSecondary,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.padding(horizontal = SpacingTokens.Base)
+                        )
+                    }
+                }
             }
 
             Spacer(modifier = Modifier.height(SpacingTokens.Small))
@@ -343,7 +405,8 @@ fun HeroWeatherSection(
                     var currentTimeMs by remember(hero.lastUpdatedEpochMs) {
                         mutableLongStateOf(System.currentTimeMillis())
                     }
-                    LaunchedEffect(hero.lastUpdatedEpochMs) {
+                    LaunchedEffect(hero.lastUpdatedEpochMs, isActivePage) {
+                        if (!isActivePage) return@LaunchedEffect
                         while (true) {
                             delay(60_000L)
                             currentTimeMs = System.currentTimeMillis()
@@ -364,30 +427,13 @@ fun HeroWeatherSection(
                 }
             }
 
-            // 6. Editorial Pull-Quote "Weather Story" Luminous Glass Card
-            val storyKey = remember(hero.locationName, hero.tempDegrees, hero.conditionText, hero.isDaytime, alert?.title, nowcast?.summaryText, isOfflineData) {
-                "${hero.locationName}_${hero.tempDegrees}_${hero.conditionText}_${hero.isDaytime}_${alert?.title.orEmpty()}_${nowcast?.summaryText.orEmpty()}_$isOfflineData"
+            // 6. Editorial Pull-Quote "Weather Story" Luminous Glass Card (zero CLS via instant offline seed)
+            val currentStory = remember(storyText, hero, telemetry, alert) {
+                storyText?.takeIf { it.isNotBlank() }
+                    ?: hero.weatherStory?.takeIf { it.isNotBlank() }
+                    ?: AiWeatherStoryService().buildOfflineStory(hero, telemetry, alert)
             }
-            var weatherStory by remember(storyKey) {
-                mutableStateOf<String?>(hero.weatherStory)
-            }
-
-            LaunchedEffect(storyKey) {
-                if (hero.weatherStory != null) {
-                    weatherStory = hero.weatherStory
-                } else {
-                    weatherStory = sharedAiService.generateStory(
-                        hero = hero,
-                        telemetry = telemetry,
-                        alert = alert,
-                        nowcast = nowcast,
-                        isOffline = isOfflineData
-                    )
-                }
-            }
-
-            val currentStory = weatherStory
-            if (!currentStory.isNullOrBlank()) {
+            if (currentStory.isNotBlank()) {
                 Spacer(modifier = Modifier.height(SpacingTokens.Large))
 
                 Row(
@@ -424,7 +470,7 @@ fun HeroWeatherSection(
                         ) {
                             Icon(
                                 imageVector = Icons.Default.AutoAwesome,
-                                contentDescription = "Editorial Note",
+                                contentDescription = null,
                                 tint = SunCoreGold,
                                 modifier = Modifier.size(IconSizeTokens.Micro)
                             )
@@ -435,11 +481,17 @@ fun HeroWeatherSection(
                                 color = SunCoreGold.copy(alpha = 0.90f)
                             )
                         }
-                        Text(
-                            text = currentStory,
-                            style = EditorialStoryTextStyle,
-                            color = SkyTextPrimary
-                        )
+                        AnimatedContent(
+                            targetState = currentStory,
+                            transitionSpec = { fadeIn() togetherWith fadeOut() },
+                            label = "story_crossfade"
+                        ) { textToShow ->
+                            Text(
+                                text = textToShow,
+                                style = EditorialStoryTextStyle,
+                                color = SkyTextPrimary
+                            )
+                        }
                     }
                 }
             }
@@ -466,6 +518,16 @@ private fun UnifiedPrecipitationNowcastCard(
     nowcast: PrecipitationNowcast?,
     upcomingHours: List<HourlyItem>
 ) {
+    val highResIntervals = remember(nowcast) {
+        if (nowcast != null && nowcast.isHighRes15Min && nowcast.intervals.isNotEmpty()) {
+            nowcast.intervals.take(8)
+        } else {
+            emptyList()
+        }
+    }
+    var scrubbedIdx by remember(highResIntervals) { mutableStateOf<Int?>(null) }
+    val scrubbedInterval = scrubbedIdx?.let { highResIntervals.getOrNull(it) }
+
     val peakIndex = remember(upcomingHours) {
         if (upcomingHours.isEmpty()) -1
         else upcomingHours.indices.maxByOrNull { idx ->
@@ -548,12 +610,29 @@ private fun UnifiedPrecipitationNowcastCard(
                     color = RainDropCyan
                 )
             }
-            if (peakHour != null && peakHour.rainProbability > 0) {
+            val headerRightText = when {
+                scrubbedInterval != null -> {
+                    val rateMmH = scrubbedInterval.precipMm * 4.0
+                    String.format(
+                        Locale.US,
+                        "%s · %.1f mm/h · %d%%",
+                        if (scrubbedInterval.minuteOffset == 0) "Now" else scrubbedInterval.timeLabel,
+                        rateMmH,
+                        scrubbedInterval.probabilityPercent
+                    )
+                }
+                highResIntervals.isNotEmpty() && nowcast != null && nowcast.maxRateMmH > 0.0 -> {
+                    String.format(Locale.US, "Peak %.1f mm/h", nowcast.maxRateMmH)
+                }
+                peakHour != null && peakHour.rainProbability > 0 -> "Peak ${peakHour.rainProbability}%"
+                else -> null
+            }
+            if (headerRightText != null) {
                 Text(
-                    text = "Peak ${peakHour.rainProbability}%",
+                    text = headerRightText,
                     style = MaterialTheme.typography.labelSmall,
                     fontWeight = FontWeight.SemiBold,
-                    color = SkyTextSecondary
+                    color = if (scrubbedInterval != null) RainDropCyan else SkyTextSecondary
                 )
             }
         }
@@ -565,7 +644,137 @@ private fun UnifiedPrecipitationNowcastCard(
             color = SkyTextPrimary
         )
 
-        if (upcomingHours.isNotEmpty()) {
+        if (highResIntervals.isNotEmpty()) {
+            val maxChartRate = remember(highResIntervals) {
+                maxOf(10.0, highResIntervals.maxOf { it.precipMm * 4.0 } * 1.15)
+            }
+            val peak15MinIdx = remember(highResIntervals) {
+                highResIntervals.indices.maxByOrNull { highResIntervals[it].precipMm } ?: -1
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(SpacingTokens.Small),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Canvas(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(ComponentTokens.PrecipNowcastBarHeight)
+                        .pointerInput(highResIntervals) {
+                            detectTapGestures { offset ->
+                                val idx = ((offset.x / size.width.coerceAtLeast(1)) * highResIntervals.size)
+                                    .toInt()
+                                    .coerceIn(0, highResIntervals.lastIndex)
+                                scrubbedIdx = if (scrubbedIdx == idx) null else idx
+                            }
+                        }
+                        .pointerInput(highResIntervals) {
+                            detectHorizontalDragGestures(
+                                onDragEnd = { scrubbedIdx = null },
+                                onDragCancel = { scrubbedIdx = null }
+                            ) { change, _ ->
+                                change.consume()
+                                val idx = ((change.position.x / size.width.coerceAtLeast(1)) * highResIntervals.size)
+                                    .toInt()
+                                    .coerceIn(0, highResIntervals.lastIndex)
+                                scrubbedIdx = idx
+                            }
+                        }
+                ) {
+                    val dashEffect = PathEffect.dashPathEffect(floatArrayOf(6f, 6f), 0f)
+                    // Real meteorological intensity guides: Light (1.0 mm/h), Moderate (4.0 mm/h), Heavy (10.0 mm/h)
+                    listOf(1.0, 4.0, 10.0).forEach { thresholdMmH ->
+                        val ratio = (thresholdMmH / maxChartRate).toFloat().coerceIn(0.05f, 0.96f)
+                        val gy = size.height * (1f - ratio)
+                        drawLine(
+                            color = GlassCardDividerColor,
+                            start = Offset(0f, gy),
+                            end = Offset(size.width, gy),
+                            strokeWidth = 1f,
+                            pathEffect = dashEffect
+                        )
+                    }
+
+                    val count = highResIntervals.size.coerceAtLeast(1)
+                    val slotWidth = size.width / count
+                    val barWidth = (slotWidth * 0.56f).coerceAtMost(22f)
+
+                    highResIntervals.forEachIndexed { idx, interval ->
+                        val rateMmH = interval.precipMm * 4.0
+                        val rateRatio = (rateMmH / maxChartRate).toFloat().coerceIn(0f, 1f)
+                        val intensityRatio = if (rateMmH > 0.0) {
+                            maxOf(rateRatio, 0.12f)
+                        } else {
+                            ((interval.probabilityPercent / 100f) * 0.14f).coerceAtLeast(0.06f)
+                        }
+
+                        val barH = size.height * intensityRatio
+                        val leftX = idx * slotWidth + (slotWidth - barWidth) * 0.5f
+                        val isActive = idx == scrubbedIdx || (scrubbedIdx == null && idx == peak15MinIdx && rateMmH >= 0.4)
+
+                        drawRoundRect(
+                            color = TempBarTrackColor,
+                            topLeft = Offset(leftX, 0f),
+                            size = Size(barWidth, size.height),
+                            cornerRadius = CornerRadius(barWidth * 0.5f, barWidth * 0.5f)
+                        )
+
+                        drawRoundRect(
+                            brush = Brush.verticalGradient(
+                                colors = if (isActive) {
+                                    listOf(PureWhite, RainDropCyan, RainDropDeepBlue)
+                                } else {
+                                    listOf(RainDropCyan.copy(alpha = 0.90f), RainDropDeepBlue.copy(alpha = 0.80f))
+                                },
+                                startY = size.height - barH,
+                                endY = size.height
+                            ),
+                            topLeft = Offset(leftX, size.height - barH),
+                            size = Size(barWidth, barH),
+                            cornerRadius = CornerRadius(barWidth * 0.5f, barWidth * 0.5f)
+                        )
+                    }
+                }
+
+                Column(
+                    modifier = Modifier.height(ComponentTokens.PrecipNowcastBarHeight),
+                    verticalArrangement = Arrangement.SpaceBetween,
+                    horizontalAlignment = Alignment.End
+                ) {
+                    Text(text = "Heavy", style = MaterialTheme.typography.labelSmall, color = SkyTextMuted)
+                    Text(text = "Mod", style = MaterialTheme.typography.labelSmall, color = SkyTextMuted)
+                    Text(text = "Light", style = MaterialTheme.typography.labelSmall, color = SkyTextMuted)
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                val first = highResIntervals.first()
+                Text(
+                    text = if (first.minuteOffset == 0) "Now" else first.timeLabel,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = SkyTextMuted
+                )
+                Text(
+                    text = highResIntervals.getOrNull(highResIntervals.size / 3)?.timeLabel ?: "",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = SkyTextMuted
+                )
+                Text(
+                    text = highResIntervals.getOrNull((highResIntervals.size * 2) / 3)?.timeLabel ?: "",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = SkyTextMuted
+                )
+                Text(
+                    text = highResIntervals.lastOrNull()?.timeLabel ?: "",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = SkyTextMuted
+                )
+            }
+        } else if (upcomingHours.isNotEmpty()) {
             Canvas(
                 modifier = Modifier
                     .fillMaxWidth()

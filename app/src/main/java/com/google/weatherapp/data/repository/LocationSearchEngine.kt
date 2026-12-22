@@ -231,7 +231,9 @@ internal object LocationSearchEngine {
         for (cand in candidates.sortedByDescending { it.score }) {
             val existingIdx = merged.indexOfFirst { isDuplicateCandidate(it.location, cand.location) }
             if (existingIdx < 0) {
-                merged.add(cand)
+                if (merged.size < 10) {
+                    merged.add(cand)
+                }
             } else {
                 val existing = merged[existingIdx]
                 if (existing.location.timezone.isNullOrBlank() && !cand.location.timezone.isNullOrBlank()) {
@@ -243,7 +245,6 @@ internal object LocationSearchEngine {
                     )
                 }
             }
-            if (merged.size >= 10) break
         }
 
         return merged.map { it.location }
@@ -276,7 +277,7 @@ internal object LocationSearchEngine {
 
     private fun isDuplicateCandidate(a: SavedLocation, b: SavedLocation): Boolean {
         val distKm = distanceKm(a.latitude, a.longitude, b.latitude, b.longitude)
-        if (distKm <= 1.5) return true
+        if (distKm <= 0.4) return true
         val normA = normalizeText(a.name)
         val normB = normalizeText(b.name)
         if (normA.isBlank() || normB.isBlank()) return false

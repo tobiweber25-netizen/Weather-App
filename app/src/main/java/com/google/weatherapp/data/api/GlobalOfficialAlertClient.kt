@@ -5,7 +5,10 @@ import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import com.google.weatherapp.data.model.OfficialWeatherAlert
 import com.google.weatherapp.data.model.SeverityRiskLevel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -14,6 +17,7 @@ import java.time.OffsetDateTime
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import kotlin.math.roundToInt
 
 /**
  * Direct free official government weather alert backups for regions with open real-time APIs:
@@ -25,25 +29,53 @@ class GlobalOfficialAlertClient(
     private val httpClient: OkHttpClient = ApiClient.okHttpClient
 ) {
 
+    private data class CachedGlobalAlerts(
+        val fetchedAtMs: Long,
+        val alerts: List<OfficialWeatherAlert>
+    )
+
     suspend fun fetchAlertsForLocation(
         latitude: Double,
         longitude: Double,
         zoneId: ZoneId? = null,
         now: Instant = Instant.now()
     ): List<OfficialWeatherAlert> = withContext(Dispatchers.IO) {
-        val alerts = mutableListOf<OfficialWeatherAlert>()
-        if (isWithinUsJurisdiction(latitude, longitude)) {
-            fetchUsNwsAlerts(latitude, longitude, zoneId, now)?.let { alerts.addAll(it) }
+        val us = isWithinUsJurisdiction(latitude, longitude)
+        val canada = isWithinCanada(latitude, longitude)
+        if (!us && !canada) return@withContext emptyList()
+
+        val nowMs = now.toEpochMilli()
+        val cacheKey = "${(latitude * 20).roundToInt()}_${(longitude * 20).roundToInt()}"
+        synchronized(locationAlertCache) {
+            val cached = locationAlertCache[cacheKey]
+            if (cached != null && (nowMs - cached.fetchedAtMs) in 0L..CACHE_TTL_MS) {
+                return@withContext cached.alerts
+            }
         }
-        if (isWithinCanada(latitude, longitude)) {
-            fetchCanadaEcccAlerts(latitude, longitude, zoneId, now)?.let { alerts.addAll(it) }
+
+        val (usResult, canadaResult) = coroutineScope {
+            val usDeferred = async { if (us) fetchUsNwsAlerts(latitude, longitude, zoneId, now) else emptyList() }
+            val canadaDeferred = async { if (canada) fetchCanadaEcccAlerts(latitude, longitude, zoneId, now) else emptyList() }
+            usDeferred.await() to canadaDeferred.await()
         }
-        alerts
+
+        val merged = buildList {
+            usResult?.let { addAll(it) }
+            canadaResult?.let { addAll(it) }
+        }
             .distinctBy { "${it.title.lowercase(Locale.ROOT)}|${it.areaName.lowercase(Locale.ROOT)}" }
             .sortedByDescending { it.severity.ordinal }
+
+        val anySuccess = (!us || usResult != null) && (!canada || canadaResult != null)
+        if (anySuccess) {
+            synchronized(locationAlertCache) {
+                locationAlertCache[cacheKey] = CachedGlobalAlerts(nowMs, merged)
+            }
+        }
+        merged
     }
 
-    private fun fetchUsNwsAlerts(
+    private suspend fun fetchUsNwsAlerts(
         latitude: Double,
         longitude: Double,
         zoneId: ZoneId?,
@@ -59,7 +91,7 @@ class GlobalOfficialAlertClient(
         return parseNwsGeoJson(body, zoneId ?: ZoneId.systemDefault(), now)
     }
 
-    private fun fetchCanadaEcccAlerts(
+    private suspend fun fetchCanadaEcccAlerts(
         latitude: Double,
         longitude: Double,
         zoneId: ZoneId?,
@@ -79,21 +111,30 @@ class GlobalOfficialAlertClient(
         return parseEcccGeoJson(body, latitude, longitude, zoneId ?: ZoneId.systemDefault(), now)
     }
 
-    private fun fetchJson(url: String, accept: String): String? = try {
+    private suspend fun fetchJson(url: String, accept: String): String? = try {
         val request = Request.Builder()
             .url(url)
             .header("Accept", accept)
-            .header("User-Agent", "AlmanacWeatherApp/1.0 (Android)")
+            .header("User-Agent", "AlmanacWeatherApp/1.0 (https://github.com/tobiweber25-netizen/Weather-App; weather-alerts@almanac.app)")
             .build()
-        httpClient.newCall(request).execute().use { response ->
+        httpClient.newCall(request).await().use { response ->
             if (!response.isSuccessful) return null
             response.body?.string()
         }
+    } catch (e: CancellationException) {
+        throw e
     } catch (_: Exception) {
         null
     }
 
     companion object {
+        private const val CACHE_TTL_MS = 10 * 60 * 1000L
+        private const val MAX_CACHE_ENTRIES = 32
+        private val locationAlertCache = object : LinkedHashMap<String, CachedGlobalAlerts>(40, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedGlobalAlerts>?): Boolean {
+                return size > MAX_CACHE_ENTRIES
+            }
+        }
         internal fun isWithinUsJurisdiction(latitude: Double, longitude: Double): Boolean {
             val conus = latitude in 24.3..49.5 && longitude in -125.0..-66.8
             val alaska = latitude in 51.0..71.6 && longitude in -179.9..-129.9
@@ -230,7 +271,11 @@ class GlobalOfficialAlertClient(
 
                     val title = alertName.trim().replaceFirstChar { it.uppercase() }
                     val mappedSeverity = when (alertType.trim().lowercase(Locale.US)) {
-                        "warning" -> SeverityRiskLevel.SEVERE
+                        "warning" -> if (isAcuteLifeSafetyWarning(title)) {
+                            SeverityRiskLevel.SEVERE
+                        } else {
+                            SeverityRiskLevel.HIGH
+                        }
                         "watch" -> SeverityRiskLevel.HIGH
                         "advisory" -> SeverityRiskLevel.MODERATE
                         "statement" -> SeverityRiskLevel.MODERATE
@@ -247,6 +292,10 @@ class GlobalOfficialAlertClient(
                     ).joinToString(", ")
 
                     val description = cleanText(props.stringOrNull("alert_text_en") ?: props.stringOrNull("description_en"))
+                    val instruction = cleanText(
+                        props.stringOrNull("instruction_en")
+                            ?: props.stringOrNull("recommended_action_en")
+                    )
                     val expiresLabel = expiresInstant?.let {
                         DateTimeFormatter.ofPattern("EEE HH:mm", Locale.US)
                             .withZone(zoneId)
@@ -268,7 +317,7 @@ class GlobalOfficialAlertClient(
                             source = "Environment Canada",
                             areaName = areaName,
                             description = description,
-                            instruction = "",
+                            instruction = instruction,
                             expiresLabel = expiresLabel,
                             severityLabel = cleanSeverityLabel,
                             expiresEpochMs = expiresInstant?.toEpochMilli()
@@ -346,9 +395,38 @@ class GlobalOfficialAlertClient(
             }
         }
 
+        private fun isAcuteLifeSafetyWarning(title: String): Boolean {
+            val lower = title.lowercase(Locale.US)
+            return lower.contains("tornado") ||
+                lower.contains("thunderstorm") ||
+                lower.contains("hurricane") ||
+                lower.contains("tropical storm") ||
+                lower.contains("blizzard") ||
+                lower.contains("freezing rain") ||
+                lower.contains("ice storm") ||
+                lower.contains("flood") ||
+                lower.contains("snowfall") ||
+                lower.contains("winter storm") ||
+                lower.contains("tsunami") ||
+                lower.contains("storm surge") ||
+                lower.contains("avalanche") ||
+                lower.contains("squall") ||
+                lower.contains("waterspout")
+        }
+
         private fun cleanText(raw: String?): String {
             if (raw.isNullOrBlank()) return ""
-            return raw.replace(Regex("\\s+"), " ").trim().take(500)
+            val collapsed = raw.replace(Regex("\\s+"), " ").trim()
+            if (collapsed.length <= 600) return collapsed
+            val slice = collapsed.substring(0, 600)
+            val sentenceEnd = maxOf(slice.lastIndexOf(". "), slice.lastIndexOf("! "), slice.lastIndexOf("? "))
+            val cutAt = if (sentenceEnd >= 300) {
+                sentenceEnd + 1
+            } else {
+                val wordBreak = slice.lastIndexOf(' ')
+                if (wordBreak >= 400) wordBreak else 600
+            }
+            return collapsed.substring(0, cutAt).trimEnd() + if (cutAt < collapsed.length && collapsed[cutAt - 1] !in charArrayOf('.', '!', '?')) "…" else ""
         }
 
         private fun JsonObject.stringOrNull(key: String): String? {

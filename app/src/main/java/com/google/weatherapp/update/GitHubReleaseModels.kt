@@ -25,6 +25,7 @@ data class OtaMetadata(
     @SerializedName("release_notes") val releaseNotes: String? = null,
     @SerializedName("apk_name") val apkName: String = "weather-app-release.apk",
     @SerializedName("apk_size") val apkSize: Long = 0L,
+    @SerializedName("sha256") val sha256: String? = null,
     @SerializedName("download_url") val downloadUrl: String
 )
 
@@ -37,7 +38,8 @@ sealed interface UpdateCheckState {
         val releaseTitle: String,
         val releaseNotes: String,
         val downloadUrl: String,
-        val assetSize: Long
+        val assetSize: Long,
+        val sha256: String? = null
     ) : UpdateCheckState
     data class UpToDate(val currentVersion: String) : UpdateCheckState
     data class Error(val message: String) : UpdateCheckState

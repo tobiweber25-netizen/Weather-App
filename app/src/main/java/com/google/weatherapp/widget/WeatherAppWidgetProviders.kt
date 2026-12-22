@@ -15,6 +15,7 @@ import com.google.weatherapp.data.local.WeatherLocalDataSource
 import com.google.weatherapp.data.model.WeatherDashboardData
 import com.google.weatherapp.data.repository.WeatherRepository
 import com.google.weatherapp.location.LocationClient
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -37,8 +38,21 @@ object WeatherWidgetUpdater {
             ?: WidgetKind.TODAY_COMPACT
     }
 
+    fun hasActiveWidgets(context: Context): Boolean {
+        val appContext = context.applicationContext
+        return try {
+            val manager = AppWidgetManager.getInstance(appContext) ?: return false
+            providerMap.any { (cls, _) ->
+                manager.getAppWidgetIds(ComponentName(appContext, cls)).isNotEmpty()
+            }
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     fun updateAllWidgets(context: Context, preloadedData: WeatherDashboardData? = null) {
         val appContext = context.applicationContext
+        if (!hasActiveWidgets(appContext)) return
         val manager = AppWidgetManager.getInstance(appContext) ?: return
         val data = preloadedData ?: WeatherLocalDataSource(appContext).getLatestCachedWeatherForActiveLocation()
 
@@ -179,6 +193,8 @@ object WeatherWidgetUpdater {
                     }
                 }
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Exception) {
             localSource.getLatestCachedWeatherForActiveLocation()
         }

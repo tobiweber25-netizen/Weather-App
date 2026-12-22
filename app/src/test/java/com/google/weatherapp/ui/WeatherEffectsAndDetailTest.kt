@@ -697,4 +697,56 @@ class WeatherEffectsAndDetailTest {
         assertFalse(com.google.weatherapp.ui.components.isPartlyCloudyCondition("Isolated Thunderstorms"))
         assertFalse(com.google.weatherapp.ui.components.isPartlyCloudyCondition("Dense Fog"))
     }
+
+    @Test
+    fun testResolveActiveEffectForNight_usesNightRainProbabilityInsteadOfDaytime() {
+        val dryNightRainyDay = DailyItem(
+            dayLabel = "Tue",
+            dateText = "11/24",
+            minTemp = 12,
+            maxTemp = 20,
+            rainProbability = 75,
+            iconUri = null,
+            conditionText = "Showers",
+            morningWind = "15 km/h",
+            afternoonWind = "18 km/h",
+            nightConditionText = "Mostly Cloudy",
+            dayRainProbability = 75,
+            nightRainProbability = 10,
+            cloudCoverPercent = 50,
+            thunderstormProbability = 5
+        )
+        assertEquals(WeatherEffectType.CLOUDY, resolveActiveEffectForNight(dryNightRainyDay))
+
+        val wetNight = dryNightRainyDay.copy(nightRainProbability = 65)
+        assertEquals(WeatherEffectType.RAIN, resolveActiveEffectForNight(wetNight))
+    }
+
+    @Test
+    fun testAiWeatherStoryService_bucketKeysAndOfflineFallbackGeneration() {
+        val service = com.google.weatherapp.ui.components.AiWeatherStoryService()
+        val hero = HeroWeather(
+            tempDegrees = 22,
+            feelsLikeDegrees = 22,
+            highDegrees = 26,
+            lowDegrees = 14,
+            conditionText = "Partly Cloudy",
+            iconUri = null,
+            isDaytime = true,
+            locationName = "Cape Town",
+            skyTheme = SkyThemeType.CLEAR_DAY
+        )
+        val telemetryLow = BentoTelemetry(10, "SW", 16, 0.0, 4, "Moderate", 55, 11, 1016, "06:00", "19:00", maxUvIndex = 6)
+        val telemetryHighUv = telemetryLow.copy(maxUvIndex = 9)
+
+        val keyBase = service.buildStoryCacheKey(hero, telemetryLow, null, null, isOffline = true)
+        val keySameBucket = service.buildStoryCacheKey(hero.copy(tempDegrees = 22), telemetryLow.copy(windSpeedKmH = 12), null, null, isOffline = true)
+        val keyUvChanged = service.buildStoryCacheKey(hero, telemetryHighUv, null, null, isOffline = true)
+        assertEquals(keyBase, keySameBucket)
+        assertNotEquals(keyBase, keyUvChanged)
+
+        val offlineHighUvStory = service.buildOfflineStory(hero, telemetryHighUv, null)
+        assertTrue(offlineHighUvStory.contains("Cape Town"))
+        assertTrue(offlineHighUvStory.contains("Peak UV reaches 9"))
+    }
 }

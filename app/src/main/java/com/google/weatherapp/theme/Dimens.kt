@@ -154,16 +154,16 @@ object DayDetailTokens {
 }
 
 object MapTokens {
-    val TopControlButtonSize: Dp = 42.dp
+    val TopControlButtonSize: Dp = 48.dp
     val LayerRailWidth: Dp = 62.dp
     val LayerRailItemHeight: Dp = 54.dp
     val LayerRailIconSize: Dp = 20.dp
     val LegendBarHeight: Dp = 6.dp
-    val TimelinePlayButtonSize: Dp = 40.dp
+    val TimelinePlayButtonSize: Dp = 48.dp
     val ReticleOuterRadius: Dp = 18.dp
     val ReticleInnerRadius: Dp = 4.dp
     val InspectorMaxWidth: Dp = 440.dp
-    val SubModeChipHeight: Dp = 32.dp
+    val SubModeChipHeight: Dp = 36.dp
     val WindParticleStrokeMin: Dp = 1.1.dp
     val WindParticleStrokeMax: Dp = 2.1.dp
     val IsobarLineWidthPx: Float = 2.2f

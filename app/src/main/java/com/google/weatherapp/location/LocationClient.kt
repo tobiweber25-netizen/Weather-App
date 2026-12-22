@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.location.Geocoder
 import android.os.Build
+import android.os.SystemClock
 import androidx.core.content.ContextCompat
 import com.google.android.gms.location.FusedLocationProviderClient
 import com.google.android.gms.location.LocationServices
@@ -65,11 +66,26 @@ class LocationClient(
                 }
                 if (!coords.locationName.isNullOrBlank()) {
                     putString("last_location_name", coords.locationName)
+                    putString("last_name_lat", coords.latitude.toString())
+                    putString("last_name_lon", coords.longitude.toString())
                 } else if (movedSignificantly && NetworkStatusHelper.isOnline(context)) {
                     // Keep the last known region name while offline so moving doesn't erase it
                     remove("last_location_name")
+                    remove("last_name_lat")
+                    remove("last_name_lon")
                 }
             }
+            .apply()
+    }
+
+    fun clearCachedCoordinates() {
+        prefs.edit()
+            .remove("last_lat")
+            .remove("last_lon")
+            .remove("last_altitude")
+            .remove("last_location_name")
+            .remove("last_name_lat")
+            .remove("last_name_lon")
             .apply()
     }
 
@@ -100,9 +116,19 @@ class LocationClient(
             val lastLocation = withTimeoutOrNull(3000L) {
                 fusedClient.lastLocation.await()
             }
-            if (!forceFresh && lastLocation != null && (now - lastLocation.time) in 0..maxAgeMs) {
+            val isFreshLastLocation = if (lastLocation != null) {
+                if (lastLocation.elapsedRealtimeNanos > 0L) {
+                    val ageNanos = SystemClock.elapsedRealtimeNanos() - lastLocation.elapsedRealtimeNanos
+                    ageNanos in 0..(maxAgeMs * 1_000_000L)
+                } else {
+                    (now - lastLocation.time) in 0..maxAgeMs
+                }
+            } else {
+                false
+            }
+            if (!forceFresh && lastLocation != null && isFreshLastLocation) {
                 val name = resolveLocationName(lastLocation.latitude, lastLocation.longitude)
-                val alt = if (lastLocation.hasAltitude()) lastLocation.altitude else null
+                val alt = extractTrustedMslAltitude(lastLocation)
                 val coords = Coordinates(lastLocation.latitude, lastLocation.longitude, name, alt)
                 saveCoordinates(coords)
                 return@withContext coords
@@ -123,7 +149,7 @@ class LocationClient(
             val resolvedLocation = currentLocation ?: lastLocation
             if (resolvedLocation != null) {
                 val name = resolveLocationName(resolvedLocation.latitude, resolvedLocation.longitude)
-                val alt = if (resolvedLocation.hasAltitude()) resolvedLocation.altitude else null
+                val alt = extractTrustedMslAltitude(resolvedLocation)
                 val coords = Coordinates(resolvedLocation.latitude, resolvedLocation.longitude, name, alt)
                 saveCoordinates(coords)
                 coords
@@ -138,8 +164,16 @@ class LocationClient(
     }
 
     private suspend fun resolveLocationName(lat: Double, lon: Double): String? {
+        val cachedName = prefs.getString("last_location_name", null)
+        val nameLat = prefs.getString("last_name_lat", null)?.toDoubleOrNull()
+        val nameLon = prefs.getString("last_name_lon", null)?.toDoubleOrNull()
+        if (!cachedName.isNullOrBlank() && nameLat != null && nameLon != null &&
+            abs(lat - nameLat) <= 0.015 && abs(lon - nameLon) <= 0.015
+        ) {
+            return cachedName
+        }
         if (!NetworkStatusHelper.isOnline(context)) {
-            return getCachedCoordinates()?.locationName
+            return cachedName
         }
         val androidName = resolveViaAndroidGeocoder(lat, lon)
         if (!androidName.isNullOrBlank()) return androidName
@@ -166,8 +200,10 @@ class LocationClient(
                     }
                 }
             } else {
-                @Suppress("DEPRECATION")
-                geocoder.getFromLocation(lat, lon, 1)?.firstOrNull()
+                withTimeoutOrNull(2500L) {
+                    @Suppress("DEPRECATION")
+                    geocoder.getFromLocation(lat, lon, 1)?.firstOrNull()
+                }
             }
 
             if (address != null) {
@@ -201,6 +237,33 @@ class LocationClient(
             throw e
         } catch (_: Exception) {
             null
+        }
+    }
+
+    private fun extractTrustedMslAltitude(location: android.location.Location): Double? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return null
+        return resolveTrustedMslAltitude(
+            sdkInt = Build.VERSION.SDK_INT,
+            hasMslAltitude = location.hasMslAltitude(),
+            mslAltitudeMeters = location.mslAltitudeMeters,
+            hasMslAccuracy = location.hasMslAltitudeAccuracy(),
+            mslAccuracyMeters = location.mslAltitudeAccuracyMeters
+        )
+    }
+
+    companion object {
+        internal fun resolveTrustedMslAltitude(
+            sdkInt: Int,
+            hasMslAltitude: Boolean,
+            mslAltitudeMeters: Double,
+            hasMslAccuracy: Boolean,
+            mslAccuracyMeters: Float
+        ): Double? {
+            if (sdkInt < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return null
+            if (!hasMslAltitude || !hasMslAccuracy) return null
+            if (!mslAltitudeMeters.isFinite() || !mslAccuracyMeters.isFinite()) return null
+            if (mslAccuracyMeters <= 0f || mslAccuracyMeters > 25f) return null
+            return mslAltitudeMeters
         }
     }
 }

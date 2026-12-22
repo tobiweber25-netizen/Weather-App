@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -17,6 +18,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -28,6 +30,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import com.google.weatherapp.data.model.DailyItem
 import com.google.weatherapp.data.model.HourlyItem
 import com.google.weatherapp.data.model.WeatherEffectType
@@ -63,7 +66,9 @@ fun DayDetailModalSheet(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = SpacingTokens.Base)
-                    .verticalScroll(rememberScrollState()),
+                    .verticalScroll(rememberScrollState())
+                    .navigationBarsPadding()
+                    .padding(bottom = SpacingTokens.Base),
                 verticalArrangement = Arrangement.spacedBy(SpacingTokens.Base)
             ) {
                 // Sheet Header with Editorial Newsreader Title & Tactile Close Pill
@@ -72,23 +77,27 @@ fun DayDetailModalSheet(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = day.dayLabel,
                             style = MaterialTheme.typography.headlineMedium,
-                            color = MaterialTheme.colorScheme.onSurface
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                         Text(
                             text = day.fullDateString.ifBlank { day.dateText },
                             style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
 
                     Box(
                         contentAlignment = Alignment.Center,
                         modifier = Modifier
-                            .size(ComponentTokens.TopBarActionButtonSize)
+                            .size(SpacingTokens.Jumbo)
                             .clip(CircleShape)
                             .background(closeBtnBg)
                             .border(BorderTokens.Hairline, closeBtnBorder, CircleShape)
@@ -105,7 +114,17 @@ fun DayDetailModalSheet(
 
                 // Top Horizontal Day Selector
                 if (allDays.size > 1) {
+                    val chipListState = rememberLazyListState()
+                    LaunchedEffect(day.dateText, day.dayLabel, allDays) {
+                        val selectedIndex = allDays.indexOfFirst {
+                            it.dateText == day.dateText && it.dayLabel == day.dayLabel
+                        }
+                        if (selectedIndex >= 0) {
+                            chipListState.animateScrollToItem(selectedIndex)
+                        }
+                    }
                     LazyRow(
+                        state = chipListState,
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(SpacingTokens.Small),
                         contentPadding = PaddingValues(vertical = SpacingTokens.ExtraSmall)
@@ -135,8 +154,6 @@ fun DayDetailModalSheet(
 
                 // Granular Telemetry Grid with Visual Micro-Gauges
                 DayDetailTelemetryGrid(day = day)
-
-                Spacer(modifier = Modifier.height(SpacingTokens.Huge))
             }
         }
     }
@@ -240,20 +257,23 @@ private fun DayDetailHourlyItem(
                 .fillMaxWidth()
                 .height(DayDetailTokens.DetailHourlyCurveHeight)
         )
+        val rainTint = if (isSystemInDarkTheme()) RainDropCyan else PrimaryLight
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Text(
                 text = "${item.tempDegrees}°",
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Bold,
                 color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 1
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
             Text(
                 text = if (item.rainProbability >= 20) "${item.rainProbability}%" else " ",
                 style = MaterialTheme.typography.labelSmall,
                 fontWeight = FontWeight.SemiBold,
-                color = if (item.rainProbability >= 20) RainDropDeepBlue else Transparent,
-                maxLines = 1
+                color = if (item.rainProbability >= 20) rainTint else Transparent,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
         }
     }
@@ -282,7 +302,7 @@ private fun DaySelectorChip(
     Box(
         modifier = Modifier
             .width(DayDetailTokens.DayChipWidth)
-            .height(DayDetailTokens.DayChipHeight)
+            .heightIn(min = DayDetailTokens.DayChipHeight)
             .clip(RoundedCornerShape(CornerTokens.Medium))
             .background(bgColor)
             .border(
@@ -296,15 +316,15 @@ private fun DaySelectorChip(
     ) {
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.SpaceBetween,
-            modifier = Modifier.fillMaxSize()
+            verticalArrangement = Arrangement.spacedBy(SpacingTokens.Micro)
         ) {
             Text(
                 text = item.dayLabel,
                 style = MaterialTheme.typography.labelMedium,
                 fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
                 color = labelColor,
-                maxLines = 1
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
 
             NothingWeatherIcon(
@@ -320,7 +340,8 @@ private fun DaySelectorChip(
                 style = MaterialTheme.typography.labelSmall,
                 fontWeight = if (isSelected) FontWeight.Bold else FontWeight.SemiBold,
                 color = tempColor,
-                maxLines = 1
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
         }
     }
@@ -433,7 +454,7 @@ private fun DayDetailHeroCard(
                 Icon(
                     imageVector = Icons.Default.WaterDrop,
                     contentDescription = "Precipitation",
-                    tint = RainDropDeepBlue,
+                    tint = if (isDark) RainDropCyan else PrimaryLight,
                     modifier = Modifier.size(IconSizeTokens.Small)
                 )
                 Text(
@@ -457,7 +478,6 @@ private fun DayNightComparisonSection(day: DailyItem) {
     val nightWindLabel = when {
         day.nightWind.isNotBlank() -> day.nightWind
         day.nightWindSpeedKmH > 0 -> "Night: ${day.nightWindSpeedKmH} km/h ${day.nightWindDirection}"
-        day.afternoonWind.isNotBlank() -> day.afternoonWind
         else -> "Light night air"
     }
 
@@ -617,8 +637,10 @@ private fun PeriodForecastCard(
                 Text(
                     text = "$precipLabel $rainProb%",
                     style = MaterialTheme.typography.labelSmall,
-                    color = RainDropDeepBlue,
-                    fontWeight = FontWeight.SemiBold
+                    color = if (isDark) RainDropCyan else PrimaryLight,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
             Row(
@@ -635,7 +657,8 @@ private fun PeriodForecastCard(
                     text = windText,
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
         }
@@ -644,6 +667,8 @@ private fun PeriodForecastCard(
 
 @Composable
 private fun DayDetailTelemetryGrid(day: DailyItem) {
+    val isDark = isSystemInDarkTheme()
+    val precipAccent = if (isDark) RainDropCyan else PrimaryLight
     Column(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(SpacingTokens.Small)
@@ -671,18 +696,29 @@ private fun DayDetailTelemetryGrid(day: DailyItem) {
 
             val sunriseDisplay = day.sunriseTime?.takeIf { it.isNotBlank() } ?: "—"
             val sunsetDisplay = day.sunsetTime?.takeIf { it.isNotBlank() } ?: "—"
-            val sunSubtitle = when (sunsetDisplay) {
-                "No Set" -> "Midnight sun (24h)"
-                "24h Night" -> "Polar night (24h)"
-                "—" -> "Sunset unavailable"
+            val daylightInfo = remember(sunriseDisplay, sunsetDisplay) {
+                computeDaylightDurationInfo(sunriseDisplay, sunsetDisplay)
+            }
+            val sunSubtitle = when {
+                sunsetDisplay == "No Set" -> "Midnight sun (24h)"
+                sunsetDisplay == "24h Night" -> "Polar night (24h)"
+                sunsetDisplay == "—" -> "Sunset unavailable"
+                daylightInfo != null -> "${daylightInfo.first} daylight · Set $sunsetDisplay"
                 else -> "Sunset $sunsetDisplay"
+            }
+            val sunBarRatio = when {
+                sunsetDisplay == "No Set" -> 1f
+                sunsetDisplay == "24h Night" -> 0f
+                sunriseDisplay == "—" -> 0f
+                daylightInfo != null -> daylightInfo.second
+                else -> 0.5f
             }
             TelemetryDetailCard(
                 title = "SUNRISE / SUNSET",
                 value = sunriseDisplay,
                 subtitle = sunSubtitle,
                 icon = Icons.Default.WbTwilight,
-                barRatio = if (sunriseDisplay == "—") 0f else 0.65f,
+                barRatio = sunBarRatio,
                 barColors = listOf(SunCoreDeepAmber, SunCoreGold),
                 modifier = Modifier.weight(1f)
             )
@@ -708,7 +744,7 @@ private fun DayDetailTelemetryGrid(day: DailyItem) {
                 subtitle = if (day.isCloudCoverUnavailable) "Cloud cover —" else "Cloud cover ${day.cloudCoverPercent}%",
                 icon = Icons.Default.Opacity,
                 barRatio = if (day.isHumidityUnavailable) 0f else (day.humidityPercent / 100f).coerceIn(0f, 1f),
-                barColors = listOf(TempBarCoolColor, RainDropDeepBlue),
+                barColors = listOf(TempBarCoolColor, precipAccent),
                 modifier = Modifier.weight(1f)
             )
         }
@@ -723,7 +759,7 @@ private fun DayDetailTelemetryGrid(day: DailyItem) {
                 subtitle = "${day.rainProbability}% probability",
                 icon = Icons.Default.WaterDrop,
                 barRatio = (day.rainProbability / 100f).coerceIn(0f, 1f),
-                barColors = listOf(RainDropCyan, RainDropDeepBlue),
+                barColors = listOf(RainDropCyan, precipAccent),
                 modifier = Modifier.weight(1f)
             )
 
@@ -775,6 +811,7 @@ private fun TelemetryDetailCard(
                 fontWeight = FontWeight.SemiBold,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f)
             )
             Spacer(modifier = Modifier.width(SpacingTokens.ExtraSmall))
@@ -791,7 +828,8 @@ private fun TelemetryDetailCard(
             style = MaterialTheme.typography.headlineLarge,
             fontWeight = FontWeight.Bold,
             color = MaterialTheme.colorScheme.onSurface,
-            maxLines = 1
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
         )
 
         // Micro visual gauge bar
@@ -824,4 +862,33 @@ private fun TelemetryDetailCard(
             maxLines = 2
         )
     }
+}
+
+private fun computeDaylightDurationInfo(sunrise: String, sunset: String): Pair<String, Float>? {
+    val riseMins = parseClockMinutesLocal(sunrise) ?: return null
+    val setMins = parseClockMinutesLocal(sunset) ?: return null
+    val durationMins = if (setMins > riseMins) setMins - riseMins else (1440 - riseMins) + setMins
+    if (durationMins <= 0 || durationMins > 1440) return null
+    val hours = durationMins / 60
+    val mins = durationMins % 60
+    val formatted = "${hours}h ${mins}m"
+    val ratio = (durationMins / 1440f).coerceIn(0f, 1f)
+    return formatted to ratio
+}
+
+private fun parseClockMinutesLocal(raw: String): Int? {
+    val clean = raw.trim().uppercase()
+    if (clean.isBlank() || clean == "—") return null
+    val isPm = clean.endsWith("PM")
+    val isAm = clean.endsWith("AM")
+    val digitsOnly = clean.removeSuffix("PM").removeSuffix("AM").trim()
+    val parts = digitsOnly.split(":")
+    if (parts.size != 2) return null
+    var hour = parts[0].trim().toIntOrNull() ?: return null
+    val minute = parts[1].trim().toIntOrNull() ?: return null
+    if (minute !in 0..59) return null
+    if (isPm && hour < 12) hour += 12
+    else if (isAm && hour == 12) hour = 0
+    if (hour !in 0..23) return null
+    return hour * 60 + minute
 }

@@ -1,12 +1,14 @@
 package com.google.weatherapp.data.api
 
 import com.google.weatherapp.data.model.LiveSatelliteStormObservation
+import com.google.weatherapp.data.model.MinutelyPrecipInterval
 import com.google.weatherapp.data.model.PrecipitationNowcast
 import com.google.weatherapp.data.model.SeverityRiskLevel
 import com.google.weatherapp.data.repository.WeatherMapper
 import com.google.weatherapp.notification.WeatherSummaryFormatter
 import org.junit.Assert.*
 import org.junit.Test
+import java.time.Instant
 
 class EumetsatLiveStormClientTest {
 
@@ -63,7 +65,8 @@ class EumetsatLiveStormClientTest {
               }]
             }
         """.trimIndent()
-        val cell = EumetsatLiveStormClient.parseRdtFeatureInfo(rdtJson)
+        val testNow = Instant.parse("2026-11-23T08:00:00Z")
+        val cell = EumetsatLiveStormClient.parseRdtFeatureInfo(rdtJson, nowUtc = testNow)
         assertNotNull(cell)
         assertEquals("Mature", cell!!.phase)
         assertEquals(8.8, cell.rainRateMmH!!, 0.01)
@@ -80,10 +83,82 @@ class EumetsatLiveStormClientTest {
               "timeStamp": "2026-11-23T07:52:01Z"
             }
         """.trimIndent()
-        val rain = EumetsatLiveStormClient.parseH40bRainFeatureInfo(rainJson)
+        val rain = EumetsatLiveStormClient.parseH40bRainFeatureInfo(rainJson, nowUtc = testNow)
         assertNotNull(rain)
         assertEquals(3.4, rain!!.rainRateMmH, 0.01)
         assertEquals(78, rain.qualityIndex)
+    }
+
+    @Test
+    fun stalenessQualityAndApproachFiltering_rejectsDepartingOrLowQualityCells() {
+        val now = Instant.parse("2026-12-22T10:00:00Z")
+
+        // Low quality H40B reading (< 50) rejected
+        val lowQualityJson = """
+            {
+              "type": "FeatureCollection",
+              "features": [{
+                "type": "Feature",
+                "properties": {"Instantaneous_rain_rate": 4.2, "Quality_index": 35}
+              }],
+              "timeStamp": "2026-12-22T09:50:00Z"
+            }
+        """.trimIndent()
+        assertNull(EumetsatLiveStormClient.parseH40bRainFeatureInfo(lowQualityJson, nowUtc = now))
+
+        // Stale H40B reading (> 45 min old) rejected
+        val staleJson = """
+            {
+              "type": "FeatureCollection",
+              "features": [{
+                "type": "Feature",
+                "properties": {"Instantaneous_rain_rate": 4.2, "Quality_index": 90}
+              }],
+              "timeStamp": "2026-12-22T08:30:00Z"
+            }
+        """.trimIndent()
+        assertNull(EumetsatLiveStormClient.parseH40bRainFeatureInfo(staleJson, nowUtc = now))
+
+        // Closing-velocity filter: cell West of user (270°) moving East (90°) approaches; moving West (270°) departs
+        assertTrue(EumetsatLiveStormClient.isStormCellApproaching(270.0, 90.0, 30.0))
+        assertFalse(EumetsatLiveStormClient.isStormCellApproaching(270.0, 270.0, 30.0))
+        assertTrue("Nearby cell within 12 km stays visible regardless of heading", EumetsatLiveStormClient.isStormCellApproaching(270.0, 270.0, 8.0))
+
+        // Departing RDT polygon 25 km West moving West is filtered out
+        val departingRdt = """
+            {
+              "type": "FeatureCollection",
+              "features": [{
+                "type": "Feature",
+                "geometry": {"type": "Point", "coordinates": [18.10, -33.92]},
+                "properties": {
+                  "PhaseLife": "Mature",
+                  "CRainRate": 9.0,
+                  "MvtSpeed": 35,
+                  "MvtDirecti": 270,
+                  "time": "2026-12-22T09:50:00Z"
+                }
+              }]
+            }
+        """.trimIndent()
+        assertNull(EumetsatLiveStormClient.parseRdtFeatureInfo(departingRdt, userLat = -33.92, userLon = 18.42, nowUtc = now))
+
+        // Reconciling interval 0 bar precipMm with live satellite rain (3.2 mm/h over 15m = 0.8 mm)
+        val baseNowcast = PrecipitationNowcast(
+            summaryText = "Light rain now",
+            isPrecipitationImminent = true,
+            nextPrecipitationOnsetMinutes = 0,
+            maxRateMmH = 0.5,
+            intervals = listOf(
+                MinutelyPrecipInterval(0, "10:00", 0.1, 60, 61),
+                MinutelyPrecipInterval(15, "10:15", 0.05, 40, 61)
+            ),
+            isHighRes15Min = true
+        )
+        val satRain = LiveSatelliteStormObservation(observedRainRateMmH = 3.2)
+        val reconciled = WeatherMapper.enhanceNowcastWithLiveSatellite(baseNowcast, satRain)!!
+        assertEquals(0.8, reconciled.intervals.first().precipMm, 0.01)
+        assertEquals(3.2, reconciled.maxRateMmH, 0.01)
     }
 
     @Test

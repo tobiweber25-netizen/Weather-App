@@ -382,4 +382,49 @@ class WeatherMapGridClientTest {
             pastHours = pastHours
         )
     }
+
+    @Test
+    fun parseMultiPointResponse_carriesValidTempAndPressureAcrossNullsWithoutFalseFreezing() {
+        val pointWithNulls = """
+            {
+              "hourly": {
+                "time": ["2026-11-23T08:00", "2026-11-23T09:00", "2026-11-23T10:00"],
+                "wind_speed_10m": [15.0, null, 20.0],
+                "wind_direction_10m": [180.0, 180.0, 180.0],
+                "wind_gusts_10m": [22.0, null, 28.0],
+                "temperature_2m": [null, 24.5, null],
+                "precipitation": [0.0, null, 1.2],
+                "cloud_cover": [20.0, null, 60.0],
+                "pressure_msl": [null, 1018.0, null],
+                "cape": [0.0, null, 300.0],
+                "weather_code": [1, null, 61]
+              }
+            }
+        """.trimIndent()
+        val bounds = MapViewportBounds(-34.0, 18.0, -33.0, 19.0, zoom = 9.0)
+        val field = WeatherMapGridClient.parseMultiPointResponse(
+            rawJson = "[$pointWithNulls,$pointWithNulls,$pointWithNulls,$pointWithNulls]",
+            bounds = bounds,
+            rows = 2,
+            cols = 2,
+            fetchEpochMs = 1000L
+        )
+        assertNotNull(field)
+        // Leading null temperature/pressure must forward-fill 24.5°C / 1018 hPa (no false 0°C freezing spot)
+        assertEquals(24.5f, field!!.temperatureC[field.index(0, 0, 0)], 0.01f)
+        assertEquals(24.5f, field.temperatureC[field.index(2, 0, 0)], 0.01f)
+        assertEquals(1018.0f, field.pressureHpa[field.index(0, 0, 0)], 0.01f)
+        assertEquals(1018.0f, field.pressureHpa[field.index(2, 0, 0)], 0.01f)
+    }
+
+    @Test
+    fun canonicalBounds_allowFineCityTierUsesSubDegreeStepAtHighZoom() {
+        val cityViewport = WeatherMapGridClient.estimateInitialViewport(-33.9249, 18.4241, zoom = 10.0)
+        val regional = WeatherMapGridClient.computePaddedFetchBounds(cityViewport, allowFineCityTier = false)
+        assertEquals(18.0, regional.north - regional.south, 1e-6)
+
+        val fine = WeatherMapGridClient.computePaddedFetchBounds(cityViewport, allowFineCityTier = true)
+        assertTrue("City tier should produce finer bounds than 2° regional grid", (fine.north - fine.south) < 18.0)
+        assertTrue((fine.north - fine.south) <= 9.0 + 1e-6)
+    }
 }
