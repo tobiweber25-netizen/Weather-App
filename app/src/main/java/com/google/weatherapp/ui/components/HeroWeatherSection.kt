@@ -38,7 +38,6 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import com.google.weatherapp.data.local.OfflineForecastProjector
 import com.google.weatherapp.data.model.BentoTelemetry
-import com.google.weatherapp.data.model.EnsembleDispersion
 import com.google.weatherapp.data.model.HeroWeather
 import com.google.weatherapp.data.model.HourlyItem
 import com.google.weatherapp.data.model.PrecipitationNowcast
@@ -67,7 +66,6 @@ fun HeroWeatherSection(
     onLocationClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
     storyText: String? = null,
-    ensemble: EnsembleDispersion? = null,
     isActivePage: Boolean = true
 ) {
     val activeEffect = remember(hero) { com.google.weatherapp.ui.resolveActiveEffect(hero) }
@@ -343,87 +341,55 @@ fun HeroWeatherSection(
                 )
             }
 
-            if (ensemble != null) {
-                var showEnsembleDetails by remember { mutableStateOf(false) }
+            // 5. Subtle Freshness / Offline Whisper
+            if (isOfflineData || hero.lastUpdatedEpochMs > 0L) {
                 Spacer(modifier = Modifier.height(SpacingTokens.Small))
-                val rangeLabel = "${ensemble.confidencePercent}% consensus · ${ensemble.p10Temp}°–${ensemble.p90Temp}°"
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(SpacingTokens.ExtraSmall)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(SpacingTokens.Small)
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(SpacingTokens.ExtraSmall),
+                    Box(
                         modifier = Modifier
-                            .defaultMinSize(minHeight = SpacingTokens.Jumbo)
-                            .clip(RoundedCornerShape(CornerTokens.Pill))
-                            .background(GlassPillHighlight)
-                            .clickable { showEnsembleDetails = !showEnsembleDetails }
-                            .padding(horizontal = SpacingTokens.Medium, vertical = SpacingTokens.Small)
-                    ) {
+                            .size(IconSizeTokens.StatusDot)
+                            .clip(CircleShape)
+                            .background(
+                                if (isOfflineData) SunCoreGold.copy(alpha = 0.92f)
+                                else TempBarMildColor.copy(alpha = 0.85f)
+                            )
+                    )
+                    if (isOfflineData) {
                         Text(
-                            text = rangeLabel,
+                            text = "Offline Forecast",
                             style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            color = SkyTextPrimary
+                            color = SunCoreGold
                         )
                     }
-                    AnimatedVisibility(visible = showEnsembleDetails) {
-                        Text(
-                            text = "${ensemble.confidenceTier} (${ensemble.modelAgreementSummary}) · P10 ${ensemble.p10Temp}° / P90 ${ensemble.p90Temp}°",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = SkyTextSecondary,
-                            textAlign = TextAlign.Center,
-                            modifier = Modifier.padding(horizontal = SpacingTokens.Base)
-                        )
-                    }
-                }
-            }
-
-            Spacer(modifier = Modifier.height(SpacingTokens.Small))
-
-            // 5. Subtle Ensemble Source & Freshness / Offline Whisper
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(SpacingTokens.Small)
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(IconSizeTokens.StatusDot)
-                        .clip(CircleShape)
-                        .background(
-                            if (isOfflineData) SunCoreGold.copy(alpha = 0.92f)
-                            else TempBarMildColor.copy(alpha = 0.85f)
-                        )
-                )
-                Text(
-                    text = if (isOfflineData) "Offline Forecast" else hero.modelSourcesLabel,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = if (isOfflineData) SunCoreGold else SkyTextMuted
-                )
-                if (hero.lastUpdatedEpochMs > 0L) {
-                    var currentTimeMs by remember(hero.lastUpdatedEpochMs) {
-                        mutableLongStateOf(System.currentTimeMillis())
-                    }
-                    LaunchedEffect(hero.lastUpdatedEpochMs, isActivePage) {
-                        if (!isActivePage) return@LaunchedEffect
-                        while (true) {
-                            delay(60_000L)
-                            currentTimeMs = System.currentTimeMillis()
+                    if (hero.lastUpdatedEpochMs > 0L) {
+                        var currentTimeMs by remember(hero.lastUpdatedEpochMs) {
+                            mutableLongStateOf(System.currentTimeMillis())
                         }
+                        LaunchedEffect(hero.lastUpdatedEpochMs, isActivePage) {
+                            if (!isActivePage) return@LaunchedEffect
+                            while (true) {
+                                delay(60_000L)
+                                currentTimeMs = System.currentTimeMillis()
+                            }
+                        }
+                        val ageText = OfflineForecastProjector.formatOfflineAgeLabel(hero.lastUpdatedEpochMs, currentTimeMs)
+                        val prefix = if (isOfflineData) "Saved" else "Updated"
+                        if (isOfflineData) {
+                            Text(
+                                text = "·",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = SkyTextMuted
+                            )
+                        }
+                        Text(
+                            text = "$prefix $ageText",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = SkyTextMuted
+                        )
                     }
-                    val ageText = OfflineForecastProjector.formatOfflineAgeLabel(hero.lastUpdatedEpochMs, currentTimeMs)
-                    val prefix = if (isOfflineData) "Saved" else "Updated"
-                    Text(
-                        text = "·",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = SkyTextMuted
-                    )
-                    Text(
-                        text = "$prefix $ageText",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = SkyTextMuted
-                    )
                 }
             }
 

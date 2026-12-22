@@ -59,6 +59,7 @@ object BorderTokens {
 
 object ComponentTokens {
     val TopBarActionButtonSize: Dp = 38.dp
+    val TopBarScrollFadeDistance: Dp = 140.dp
     val HourlyCardWidth: Dp = 66.dp
     val HourlyCardHeight: Dp = 154.dp
     val HourlyCurveCanvasHeight: Dp = 36.dp

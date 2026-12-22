@@ -396,34 +396,6 @@ private fun DayDetailHeroCard(
                             maxLines = 1
                         )
                     }
-
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(SpacingTokens.ExtraSmall),
-                        modifier = Modifier.padding(top = SpacingTokens.ExtraSmall)
-                    ) {
-                        val confDotColor = when {
-                            day.confidencePercent >= 85 -> UvLowGreen
-                            day.confidencePercent >= 70 -> UvModerateYellow
-                            else -> UvHighOrange
-                        }
-                        Box(
-                            modifier = Modifier
-                                .size(IconSizeTokens.StatusDot)
-                                .clip(CircleShape)
-                                .background(confDotColor)
-                        )
-                        val agreementText = if (day.modelSpreadDegrees > 0.0) {
-                            "${day.confidencePercent}% consensus · ±${day.modelSpreadDegrees}° spread"
-                        } else {
-                            "${day.confidencePercent}% single-source forecast"
-                        }
-                        Text(
-                            text = agreementText,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
                 }
             }
 

@@ -4,12 +4,11 @@ import android.Manifest
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -45,6 +44,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.text.font.FontWeight
@@ -336,11 +336,14 @@ fun WeatherScreen(
         label = "sky_bottom"
     )
 
-    var isScrolledPastHero by remember { mutableStateOf(false) }
-    val topBarScrimAlphaState = animateFloatAsState(
-        targetValue = if (isScrolledPastHero) 1f else 0f,
-        animationSpec = tween(durationMillis = 260),
-        label = "topbar_scrim_alpha"
+    var targetTopBarScrollProgress by remember { mutableFloatStateOf(0f) }
+    val topBarScrimProgressState = animateFloatAsState(
+        targetValue = targetTopBarScrollProgress,
+        animationSpec = spring(
+            stiffness = Spring.StiffnessMediumLow,
+            dampingRatio = Spring.DampingRatioNoBouncy
+        ),
+        label = "topbar_scroll_progress"
     )
 
     var widgetOrder by remember {
@@ -526,16 +529,27 @@ fun WeatherScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .drawBehind {
-                                val alpha = topBarScrimAlphaState.value
-                                if (alpha > 0.01f) {
-                                    drawRect(GlassHeaderScrim.copy(alpha = 0.82f * alpha))
-                                }
-                                if (alpha > 0.05f) {
-                                    drawLine(
-                                        color = GlassCardBorderLight.copy(alpha = 0.45f * alpha),
-                                        start = Offset(0f, size.height),
-                                        end = Offset(size.width, size.height),
-                                        strokeWidth = 1f
+                                val progress = topBarScrimProgressState.value
+                                if (progress > 0.005f) {
+                                    val skyTop = skyTopState.value
+                                    drawRect(
+                                        brush = Brush.verticalGradient(
+                                            colorStops = arrayOf(
+                                                0.00f to skyTop.copy(alpha = 0.88f * progress),
+                                                0.55f to skyTop.copy(alpha = 0.72f * progress),
+                                                0.82f to skyTop.copy(alpha = 0.34f * progress),
+                                                1.00f to Transparent
+                                            )
+                                        )
+                                    )
+                                    drawRect(
+                                        brush = Brush.verticalGradient(
+                                            colorStops = arrayOf(
+                                                0.00f to GlassHeaderScrim.copy(alpha = 0.18f * progress),
+                                                0.60f to GlassHeaderScrim.copy(alpha = 0.08f * progress),
+                                                1.00f to Transparent
+                                            )
+                                        )
                                     )
                                 }
                             }
@@ -582,41 +596,6 @@ fun WeatherScreen(
                                         style = AlmanacWordmarkTextStyle,
                                         color = SkyTextPrimary
                                     )
-
-                                    val successHero = (visibleUiState as? WeatherUiState.Success)?.data?.hero
-                                    AnimatedVisibility(
-                                        visible = isScrolledPastHero && successHero != null,
-                                        enter = fadeIn(tween(220)),
-                                        exit = fadeOut(tween(180))
-                                    ) {
-                                        if (successHero != null) {
-                                            Row(
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(SpacingTokens.ExtraSmall),
-                                                modifier = Modifier
-                                                    .clip(RoundedCornerShape(CornerTokens.Pill))
-                                                    .background(GlassPillHighlight)
-                                                    .border(
-                                                        BorderTokens.Hairline,
-                                                        GlassRimSpecularTop,
-                                                        RoundedCornerShape(CornerTokens.Pill)
-                                                    )
-                                                    .padding(
-                                                        horizontal = SpacingTokens.Small,
-                                                        vertical = SpacingTokens.Micro
-                                                    )
-                                            ) {
-                                                Text(
-                                                    text = "${successHero.locationName} · ${successHero.tempDegrees}°",
-                                                    style = MaterialTheme.typography.labelMedium,
-                                                    fontWeight = FontWeight.SemiBold,
-                                                    color = SkyTextPrimary,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis
-                                                )
-                                            }
-                                        }
-                                    }
                                 }
                             },
                             actions = {
@@ -798,14 +777,22 @@ fun WeatherScreen(
                         val pageState = pageStates[pageKey] ?: WeatherUiState.Loading
                         val isCurrentPage = pageIndex == pagerState.currentPage
                         val pageListState = rememberLazyListState()
-                        val pageScrolledPastHero by remember(pageListState) {
+                        val topBarFadeDistancePx = with(LocalDensity.current) {
+                            ComponentTokens.TopBarScrollFadeDistance.toPx()
+                        }
+                        val pageScrollProgress by remember(pageListState, topBarFadeDistancePx) {
                             derivedStateOf {
-                                pageListState.firstVisibleItemIndex > 0 || pageListState.firstVisibleItemScrollOffset > 190
+                                val raw = if (pageListState.firstVisibleItemIndex > 0) {
+                                    1f
+                                } else {
+                                    (pageListState.firstVisibleItemScrollOffset / topBarFadeDistancePx).coerceIn(0f, 1f)
+                                }
+                                raw * raw * (3f - 2f * raw)
                             }
                         }
-                        LaunchedEffect(isCurrentPage, pageScrolledPastHero) {
+                        LaunchedEffect(isCurrentPage, pageScrollProgress) {
                             if (isCurrentPage) {
-                                isScrolledPastHero = pageScrolledPastHero
+                                targetTopBarScrollProgress = pageScrollProgress
                             }
                         }
 
@@ -958,7 +945,6 @@ fun WeatherScreen(
                                                         onLocationClick = { showLocationPicker = true },
                                                         modifier = widgetModifier,
                                                         storyText = pageStories[pageKey],
-                                                        ensemble = data.ensemble,
                                                         isActivePage = pageIndex == pagerState.settledPage
                                                     )
                                                     DashboardSection.ALERT -> SevereWeatherAlertPill(
