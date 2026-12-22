@@ -1,6 +1,7 @@
 package com.google.weatherapp.data.repository
 
 import com.google.weatherapp.data.api.*
+import com.google.weatherapp.data.local.AdaptiveModelAdjustments
 import com.google.weatherapp.data.model.*
 import java.time.Duration
 import java.time.Instant
@@ -42,7 +43,10 @@ internal object WeatherMapper {
         fallbackTimezone: String? = null,
         referenceNow: ZonedDateTime? = null,
         liveSatellite: LiveSatelliteStormObservation? = null,
-        userMslAltitudeMeters: Double? = null
+        userMslAltitudeMeters: Double? = null,
+        probabilisticEnsemble: ProbabilisticEnsembleData? = null,
+        radarNowcast: PrecipitationNowcast? = null,
+        adaptiveAdjustments: AdaptiveModelAdjustments? = null
     ): WeatherDashboardData {
         val zoneId = resolveBestZoneId(
             current.timeZone?.id,
@@ -91,7 +95,8 @@ internal object WeatherMapper {
             modelTemps = currentOmModels,
             leadHours = 0,
             promotedRegionalModelId = promotedModel,
-            coastalDampedModels = coastalDamped
+            coastalDampedModels = coastalDamped,
+            adaptiveAdjustments = adaptiveAdjustments
         ) ?: gTemp ?: omTemp ?: omHourlyByDateHour[nowHourKey]?.temp
             ?: throw IllegalStateException("No current temperature available for this location")
 
@@ -184,7 +189,8 @@ internal object WeatherMapper {
             modelTemps = omHigh?.let { mapOf(WeatherConsensus.MODEL_BEST_MATCH to it) } ?: emptyMap(),
             leadHours = 12,
             promotedRegionalModelId = promotedModel,
-            coastalDampedModels = coastalDamped
+            coastalDampedModels = coastalDamped,
+            adaptiveAdjustments = adaptiveAdjustments
         )?.plus(currentElevAdj)?.roundToInt() ?: blendedCurrentTemp
 
         val gLow = extractGoogleTempCelsius(todayForecast?.minTemperature)
@@ -194,7 +200,8 @@ internal object WeatherMapper {
             modelTemps = omLow?.let { mapOf(WeatherConsensus.MODEL_BEST_MATCH to it) } ?: emptyMap(),
             leadHours = 24,
             promotedRegionalModelId = promotedModel,
-            coastalDampedModels = coastalDamped
+            coastalDampedModels = coastalDamped,
+            adaptiveAdjustments = adaptiveAdjustments
         )?.plus(currentElevAdj)?.roundToInt() ?: blendedCurrentTemp
 
         val activeOmModelCount = when {
@@ -225,12 +232,18 @@ internal object WeatherMapper {
             omTodayPop?.let { add(it) }
         }
 
-        val ensemble = WeatherConsensus.computeMultiModelDispersion(
+        val baseEnsemble = WeatherConsensus.computeMultiModelDispersion(
             centerTemp = blendedCurrentTemp,
             tempSamples = currentTempSamples,
             highTempSamples = todayHighSamples,
             popSamples = todayPopSamples,
             dayIndex = 0
+        )
+        val ensemble = enrichEnsembleWithProbabilisticFeed(
+            base = baseEnsemble,
+            probabilisticEnsemble = probabilisticEnsemble,
+            hourKey = nowHourKey,
+            dateIso = (todayLocalDate ?: locationToday).toString()
         )
         val heroConfidence = ensemble.confidencePercent
         val modelLabel = when {
@@ -379,11 +392,13 @@ internal object WeatherMapper {
 
         // Build Short-Term Precipitation Forecast (or native 15-min nowcast in Central Europe / North America)
         val useNative15Min = WeatherConsensus.hasNative15MinNowcast(latitude, longitude)
-        val baseNowcast = if (useNative15Min && omForecast?.minutely15 != null) {
-            parsePrecipitationNowcast(omForecast.minutely15, zoneId, referenceNow = nowZoned.toLocalDateTime())
-                ?: buildShortTermRainForecast(hourlyItems)
-        } else {
-            buildShortTermRainForecast(hourlyItems)
+        val baseNowcast = when {
+            radarNowcast?.isPrecipitationImminent == true && !useNative15Min -> radarNowcast
+            useNative15Min && omForecast?.minutely15 != null ->
+                parsePrecipitationNowcast(omForecast.minutely15, zoneId, referenceNow = nowZoned.toLocalDateTime())
+                    ?: radarNowcast?.takeIf { it.isPrecipitationImminent }
+                    ?: buildShortTermRainForecast(hourlyItems)
+            else -> buildShortTermRainForecast(hourlyItems)
         }
         val nowcast = enhanceNowcastWithLiveSatellite(baseNowcast, liveSatellite)
 
@@ -572,10 +587,10 @@ internal object WeatherMapper {
             )
 
             val rawBlendedMax = WeatherConsensus.blendConsensusTemperature(
-                gMax, maxModelMap, leadHoursMidday, promotedModel, coastalDamped
+                gMax, maxModelMap, leadHoursMidday, promotedModel, coastalDamped, adaptiveAdjustments
             )?.plus(dayElevAdj)?.roundToInt() ?: hourlyMax ?: rawHighTemp
             val rawBlendedMin = WeatherConsensus.blendConsensusTemperature(
-                gMin, minModelMap, leadHoursMidday + 12, promotedModel, coastalDamped
+                gMin, minModelMap, leadHoursMidday + 12, promotedModel, coastalDamped, adaptiveAdjustments
             )?.plus(nightElevAdj)?.roundToInt() ?: hourlyMin ?: rawLowTemp
 
             // Bound daily high accurately without letting rolling past-24h history from yesterday
@@ -761,6 +776,10 @@ internal object WeatherMapper {
                 coastalDampedModels = coastalDamped
             )?.roundToInt() ?: blendedMin
 
+            val dayEnsembleStats = probabilisticEnsemble
+                ?.takeIf { it.totalMembers >= 10 }
+                ?.dailyByDate
+                ?.get(localDate.toString())
             DailyItem(
                 dayLabel = dayLabel,
                 dateText = dateText,
@@ -791,8 +810,8 @@ internal object WeatherMapper {
                 nightWindSpeedKmH = nightWindData.first,
                 nightWindDirection = nightWindData.second,
                 hourlyForecast = dayHourly,
-                confidencePercent = dayDispersion.confidencePercent,
-                modelSpreadDegrees = dayDispersion.modelSpreadDegrees,
+                confidencePercent = dayEnsembleStats?.confidencePercent ?: dayDispersion.confidencePercent,
+                modelSpreadDegrees = dayEnsembleStats?.spreadDegrees ?: dayDispersion.modelSpreadDegrees,
                 dayRainProbability = blendedDayPop,
                 nightRainProbability = blendedNightPop,
                 nightWind = nightWindStr,
@@ -951,7 +970,10 @@ internal object WeatherMapper {
         fallbackTimezone: String? = null,
         referenceNow: ZonedDateTime? = null,
         liveSatellite: LiveSatelliteStormObservation? = null,
-        userMslAltitudeMeters: Double? = null
+        userMslAltitudeMeters: Double? = null,
+        probabilisticEnsemble: ProbabilisticEnsembleData? = null,
+        radarNowcast: PrecipitationNowcast? = null,
+        adaptiveAdjustments: AdaptiveModelAdjustments? = null
     ): WeatherDashboardData {
         val zoneId = resolveBestZoneId(omForecast.timezone, fallbackTimezone)
         val timezoneId = zoneId.id
@@ -993,7 +1015,8 @@ internal object WeatherMapper {
             modelTemps = currentModelMap,
             leadHours = 0,
             promotedRegionalModelId = promotedModel,
-            coastalDampedModels = coastalDamped
+            coastalDampedModels = coastalDamped,
+            adaptiveAdjustments = adaptiveAdjustments
         ) ?: omCurrent?.temperature2m
             ?: omHourlyByDateHour[nowHourKey]?.temp
             ?: throw IllegalStateException("No current temperature available from Open-Meteo")
@@ -1033,11 +1056,17 @@ internal object WeatherMapper {
         )
         val feelsReason = buildFeelsLikeReason(currentTemp, feelsLike, effectiveHumidityForPhysics, windSpeed, isDay)
 
-        val ensemble = WeatherConsensus.computeMultiModelDispersion(
+        val baseEnsemble = WeatherConsensus.computeMultiModelDispersion(
             centerTemp = currentTemp,
             tempSamples = currentModelMap.values.toList(),
             popSamples = omForecast.daily?.precipitationProbabilityMax?.firstOrNull()?.let { listOf(it) } ?: emptyList(),
             dayIndex = 0
+        )
+        val ensemble = enrichEnsembleWithProbabilisticFeed(
+            base = baseEnsemble,
+            probabilisticEnsemble = probabilisticEnsemble,
+            hourKey = nowHourKey,
+            dateIso = locationToday.toString()
         )
 
         val rawHighTemp = omForecast.daily?.temperature2mMax?.firstOrNull()?.plus(currentElevAdj)?.roundToInt() ?: currentTemp
@@ -1055,11 +1084,13 @@ internal object WeatherMapper {
         }
 
         val useNative15Min = WeatherConsensus.hasNative15MinNowcast(latitude, longitude)
-        val baseNowcast = if (useNative15Min && omForecast.minutely15 != null) {
-            parsePrecipitationNowcast(omForecast.minutely15, zoneId, referenceNow = nowZoned.toLocalDateTime())
-                ?: buildShortTermRainForecast(hourlyItems)
-        } else {
-            buildShortTermRainForecast(hourlyItems)
+        val baseNowcast = when {
+            radarNowcast?.isPrecipitationImminent == true && !useNative15Min -> radarNowcast
+            useNative15Min && omForecast.minutely15 != null ->
+                parsePrecipitationNowcast(omForecast.minutely15, zoneId, referenceNow = nowZoned.toLocalDateTime())
+                    ?: radarNowcast?.takeIf { it.isPrecipitationImminent }
+                    ?: buildShortTermRainForecast(hourlyItems)
+            else -> buildShortTermRainForecast(hourlyItems)
         }
         val nowcast = enhanceNowcastWithLiveSatellite(baseNowcast, liveSatellite)
 
@@ -1169,11 +1200,11 @@ internal object WeatherMapper {
                 isDaytime = false,
                 cloudCoverPercent = matchingSlots.mapNotNull { it.cloudCover }.takeIf { it.isNotEmpty() }?.average()?.roundToInt()
             )
-            val rawDayMax = WeatherConsensus.blendConsensusTemperature(null, windowHighs, leadMidday, promotedModel, coastalDamped)
+            val rawDayMax = WeatherConsensus.blendConsensusTemperature(null, windowHighs, leadMidday, promotedModel, coastalDamped, adaptiveAdjustments)
                 ?.plus(dayElevAdj)?.roundToInt()
                 ?: omForecast.daily?.temperature2mMax?.getOrNull(idx)?.plus(dayElevAdj)?.roundToInt()
                 ?: hourlyMax ?: rawHighTemp
-            val rawDayMin = WeatherConsensus.blendConsensusTemperature(null, windowLows, leadMidday + 12, promotedModel, coastalDamped)
+            val rawDayMin = WeatherConsensus.blendConsensusTemperature(null, windowLows, leadMidday + 12, promotedModel, coastalDamped, adaptiveAdjustments)
                 ?.plus(nightElevAdj)?.roundToInt()
                 ?: omForecast.daily?.temperature2mMin?.getOrNull(idx)?.plus(nightElevAdj)?.roundToInt()
                 ?: hourlyMin ?: rawLowTemp
@@ -1255,8 +1286,8 @@ internal object WeatherMapper {
                 nightWindSpeedKmH = nightWind.first,
                 nightWindDirection = nightWind.second,
                 hourlyForecast = dayHours,
-                confidencePercent = dayDispersion.confidencePercent,
-                modelSpreadDegrees = dayDispersion.modelSpreadDegrees,
+                confidencePercent = probabilisticEnsemble?.takeIf { it.totalMembers >= 10 }?.dailyByDate?.get(localDate.toString())?.confidencePercent ?: dayDispersion.confidencePercent,
+                modelSpreadDegrees = probabilisticEnsemble?.takeIf { it.totalMembers >= 10 }?.dailyByDate?.get(localDate.toString())?.spreadDegrees ?: dayDispersion.modelSpreadDegrees,
                 dayRainProbability = dayRainPop,
                 nightRainProbability = nightRainPop,
                 nightWind = formatPeriodWind("Night", nightWind.first, nightWind.second),
@@ -1475,17 +1506,74 @@ internal object WeatherMapper {
                 precipitationLabel = "Rain"
             )
         }
+        val stepMins = if (baseNowcast.intervals.size >= 2) {
+            (baseNowcast.intervals[1].minuteOffset - baseNowcast.intervals[0].minuteOffset).coerceIn(5, 60)
+        } else {
+            15
+        }
+        val satIntervalMm = rate * (stepMins / 60.0)
+        val reconciledIntervals = if (baseNowcast.intervals.isNotEmpty() && satIntervalMm > baseNowcast.intervals[0].precipMm) {
+            baseNowcast.intervals.toMutableList().also { list ->
+                list[0] = list[0].copy(
+                    precipMm = satIntervalMm,
+                    probabilityPercent = maxOf(list[0].probabilityPercent, 85),
+                    weatherCode = if (list[0].weatherCode in 51..99) list[0].weatherCode else 61
+                )
+            }
+        } else {
+            baseNowcast.intervals
+        }
         return if (!baseNowcast.isHighRes15Min && baseNowcast.nextPrecipitationOnsetMinutes == 0 &&
             !baseNowcast.summaryText.contains("satellite", ignoreCase = true)
         ) {
             baseNowcast.copy(
                 summaryText = "${baseNowcast.summaryText.removeSuffix(".")} · Satellite ~$rateText",
                 maxRateMmH = maxOf(baseNowcast.maxRateMmH, rate),
-                onsetRateMmH = maxOf(baseNowcast.onsetRateMmH, rate)
+                onsetRateMmH = maxOf(baseNowcast.onsetRateMmH, rate),
+                intervals = reconciledIntervals
+            )
+        } else if (reconciledIntervals !== baseNowcast.intervals) {
+            baseNowcast.copy(
+                maxRateMmH = maxOf(baseNowcast.maxRateMmH, rate),
+                intervals = reconciledIntervals
             )
         } else {
             baseNowcast
         }
+    }
+
+    internal fun enrichEnsembleWithProbabilisticFeed(
+        base: EnsembleDispersion,
+        probabilisticEnsemble: ProbabilisticEnsembleData?,
+        hourKey: String,
+        dateIso: String
+    ): EnsembleDispersion {
+        if (probabilisticEnsemble == null || probabilisticEnsemble.totalMembers < 10) return base
+        val hourStats = probabilisticEnsemble.hourlyByTime[hourKey]
+        val dayStats = probabilisticEnsemble.dailyByDate[dateIso]
+        val members = hourStats?.memberCount ?: dayStats?.memberCount ?: probabilisticEnsemble.totalMembers
+        val p10 = hourStats?.p10TempC?.roundToInt() ?: dayStats?.lowP10C?.roundToInt() ?: base.p10Temp
+        val p90 = hourStats?.p90TempC?.roundToInt() ?: dayStats?.highP90C?.roundToInt() ?: base.p90Temp
+        val halfSpread = if (hourStats != null) {
+            roundOneDecimal((hourStats.p90TempC - hourStats.p10TempC) / 2.0)
+        } else {
+            dayStats?.spreadDegrees ?: base.modelSpreadDegrees
+        }
+        val confidence = dayStats?.confidencePercent ?: base.confidencePercent
+        val tier = when {
+            confidence >= 88 -> "High Agreement"
+            confidence >= 72 -> "Moderate Spread"
+            else -> "High Uncertainty"
+        }
+        val summary = "$tier · $members-member ensemble (P10–P90: ${minOf(p10, p90)}°–${maxOf(p10, p90)}°)"
+        return base.copy(
+            modelSpreadDegrees = halfSpread,
+            p10Temp = minOf(p10, p90),
+            p90Temp = maxOf(p10, p90),
+            confidencePercent = confidence,
+            confidenceTier = tier,
+            modelAgreementSummary = summary
+        )
     }
 
     private fun buildSevereAlertInfo(

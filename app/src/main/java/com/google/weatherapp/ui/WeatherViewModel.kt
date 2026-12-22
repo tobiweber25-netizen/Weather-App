@@ -46,7 +46,8 @@ data class PageNavigationEvent(
 class WeatherViewModel @JvmOverloads constructor(
     application: Application,
     private val repository: WeatherRepository = WeatherRepository(
-        localDataSource = WeatherLocalDataSource(application)
+        localDataSource = WeatherLocalDataSource(application),
+        verificationDb = com.google.weatherapp.data.local.ForecastVerificationDb(application)
     ),
     private val locationClient: LocationClient = LocationClient(application),
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,

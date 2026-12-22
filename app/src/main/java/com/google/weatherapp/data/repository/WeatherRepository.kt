@@ -2,6 +2,8 @@ package com.google.weatherapp.data.repository
 
 import com.google.weatherapp.BuildConfig
 import com.google.weatherapp.data.api.*
+import com.google.weatherapp.data.local.AdaptiveModelAdjustments
+import com.google.weatherapp.data.local.ForecastVerificationDb
 import com.google.weatherapp.data.local.WeatherLocalDataSource
 import com.google.weatherapp.data.model.*
 import com.google.weatherapp.ui.LocationSearchState
@@ -22,6 +24,9 @@ class WeatherRepository(
     private val sawsAlertClient: SawsAlertClient = ApiClient.sawsAlertClient,
     private val globalOfficialAlertClient: GlobalOfficialAlertClient = ApiClient.globalOfficialAlertClient,
     private val eumetsatLiveStormClient: EumetsatLiveStormClient = ApiClient.eumetsatLiveStormClient,
+    private val ensembleService: OpenMeteoEnsembleService? = ApiClient.openMeteoEnsembleService,
+    private val radarNowcastClient: RadarNowcastClient? = ApiClient.radarNowcastClient,
+    private val verificationDb: ForecastVerificationDb? = null,
     private val apiKey: String = BuildConfig.GOOGLE_WEATHER_API_KEY,
     private val localDataSource: WeatherLocalDataSource? = null
 ) {
@@ -389,6 +394,30 @@ class WeatherRepository(
                         }
                     }
                 }
+                val ensembleDeferred = async {
+                    if (!includeSecondaryFeeds || ensembleService == null) return@async null
+                    withTimeoutOrNull(3500L) {
+                        safeCall("Open-Meteo probabilistic ensemble") {
+                            OpenMeteoEnsembleParser.parse(
+                                ensembleService.getEnsembleForecast(
+                                    latitude = latitude,
+                                    longitude = longitude
+                                )
+                            )
+                        }
+                    }
+                }
+                val radarNowcastDeferred = async {
+                    if (!includeSecondaryFeeds || radarNowcastClient == null) return@async null
+                    withTimeoutOrNull(2500L) {
+                        safeCall("Radar upwind nowcast") {
+                            radarNowcastClient.fetchRadarNowcast(
+                                latitude = latitude,
+                                longitude = longitude
+                            )
+                        }
+                    }
+                }
 
                 val gCurrent = googleCurrentDeferred.await()
                 val gHourly = googleHourlyDeferred.await()
@@ -400,6 +429,37 @@ class WeatherRepository(
                 val omConsensus = consensusDeferred.await()
                 val omAqi = airQualityDeferred.await()
                 val liveSatellite = liveSatelliteDeferred.await()
+                val probabilisticEnsemble = ensembleDeferred.await()
+                val radarNowcast = radarNowcastDeferred.await()
+
+                val adaptiveAdjustments: AdaptiveModelAdjustments? = if (verificationDb != null) {
+                    val nowEpochMs = System.currentTimeMillis()
+                    val obsTemp = gCurrent?.temperature?.degrees ?: omForecast?.current?.temperature2m
+                    val obsRaining = (gCurrent?.precipitation?.qpf?.quantity ?: 0.0) >= 0.1 ||
+                        (omForecast?.current?.precipitation ?: 0.0) >= 0.1
+                    if (obsTemp != null) {
+                        verificationDb.gradeWithObservation(
+                            latitude = latitude,
+                            longitude = longitude,
+                            observedTempC = obsTemp,
+                            observedRaining = obsRaining,
+                            nowEpochMs = nowEpochMs
+                        )
+                    }
+                    verificationDb.logConsensusSnapshots(
+                        latitude = latitude,
+                        longitude = longitude,
+                        consensus = omConsensus,
+                        nowEpochMs = nowEpochMs
+                    )
+                    verificationDb.getAdaptiveAdjustments(
+                        latitude = latitude,
+                        longitude = longitude,
+                        leadHours = 24
+                    )
+                } else {
+                    null
+                }
 
                 val hasUsableGoogle = gCurrent?.temperature?.degrees != null &&
                     !gDaily?.forecastDays.isNullOrEmpty()
@@ -422,7 +482,10 @@ class WeatherRepository(
                         globalOfficialAlerts = globalOfficialAlerts,
                         fallbackTimezone = fallbackTimezone,
                         liveSatellite = liveSatellite,
-                        userMslAltitudeMeters = altitude
+                        userMslAltitudeMeters = altitude,
+                        probabilisticEnsemble = probabilisticEnsemble,
+                        radarNowcast = radarNowcast,
+                        adaptiveAdjustments = adaptiveAdjustments
                     )
                     hasUsableOpenMeteo -> WeatherMapper.mapOpenMeteoFallbackDashboardData(
                         omForecast = omForecast!!,
@@ -436,7 +499,10 @@ class WeatherRepository(
                         globalOfficialAlerts = globalOfficialAlerts,
                         fallbackTimezone = fallbackTimezone,
                         liveSatellite = liveSatellite,
-                        userMslAltitudeMeters = altitude
+                        userMslAltitudeMeters = altitude,
+                        probabilisticEnsemble = probabilisticEnsemble,
+                        radarNowcast = radarNowcast,
+                        adaptiveAdjustments = adaptiveAdjustments
                     )
                     else -> throw IllegalStateException("Weather sources unavailable for this location")
                 }

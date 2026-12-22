@@ -11,6 +11,7 @@ class WeatherApplication : Application() {
         ApiClient.init(this)
         WeatherNotificationHelper.createNotificationChannels(this)
         WeatherNotificationScheduler.ensureScheduled(this)
+        com.google.weatherapp.data.local.MetarVerificationWorker.schedulePeriodic(this)
     }
 }
 

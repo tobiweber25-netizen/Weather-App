@@ -19,6 +19,7 @@ import kotlin.coroutines.resumeWithException
 object ApiClient {
     private const val GOOGLE_BASE_URL = "https://weather.googleapis.com/v1/"
     private const val OPEN_METEO_FORECAST_URL = "https://api.open-meteo.com/"
+    private const val OPEN_METEO_ENSEMBLE_URL = "https://ensemble-api.open-meteo.com/"
     private const val OPEN_METEO_AQI_URL = "https://air-quality-api.open-meteo.com/"
     private const val OPEN_METEO_GEO_URL = "https://geocoding-api.open-meteo.com/"
     private const val PHOTON_GEO_URL = "https://photon.komoot.io/"
@@ -84,6 +85,15 @@ object ApiClient {
             .create(OpenMeteoForecastService::class.java)
     }
 
+    val openMeteoEnsembleService: OpenMeteoEnsembleService by lazy {
+        Retrofit.Builder()
+            .baseUrl(OPEN_METEO_ENSEMBLE_URL)
+            .client(okHttpClient)
+            .addConverterFactory(GsonConverterFactory.create())
+            .build()
+            .create(OpenMeteoEnsembleService::class.java)
+    }
+
     val openMeteoAirQualityService: OpenMeteoAirQualityService by lazy {
         Retrofit.Builder()
             .baseUrl(OPEN_METEO_AQI_URL)
@@ -116,6 +126,8 @@ object ApiClient {
     val globalOfficialAlertClient: GlobalOfficialAlertClient by lazy { GlobalOfficialAlertClient(okHttpClient) }
 
     val eumetsatLiveStormClient: EumetsatLiveStormClient by lazy { EumetsatLiveStormClient(okHttpClient) }
+
+    val radarNowcastClient: RadarNowcastClient by lazy { RadarNowcastClient(okHttpClient) }
 }
 
 internal suspend fun Call.await(): Response = suspendCancellableCoroutine { cont ->

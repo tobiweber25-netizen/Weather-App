@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="sharedpref" path="weather_cache.xml" />
+        <exclude domain="sharedpref" path="weather_location_cache.xml" />
+        <exclude domain="database" path="almanac_verification.db" />
+        <exclude domain="database" path="almanac_verification.db-journal" />
+        <exclude domain="database" path="almanac_verification.db-wal" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="sharedpref" path="weather_cache.xml" />
+        <exclude domain="sharedpref" path="weather_location_cache.xml" />
+        <exclude domain="database" path="almanac_verification.db" />
+        <exclude domain="database" path="almanac_verification.db-journal" />
+        <exclude domain="database" path="almanac_verification.db-wal" />
+    </device-transfer>
+</data-extraction-rules>

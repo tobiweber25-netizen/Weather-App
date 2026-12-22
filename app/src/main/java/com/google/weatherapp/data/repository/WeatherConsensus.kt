@@ -3,6 +3,7 @@ package com.google.weatherapp.data.repository
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.google.weatherapp.data.api.OpenMeteoAirQualityCurrent
+import com.google.weatherapp.data.local.AdaptiveModelAdjustments
 import com.google.weatherapp.data.model.EnsembleDispersion
 import kotlin.math.abs
 import kotlin.math.ceil
@@ -201,7 +202,8 @@ internal object WeatherConsensus {
         modelId: String,
         leadHours: Int,
         promotedRegionalModelId: String? = null,
-        coastalDampedModels: Set<String> = emptySet()
+        coastalDampedModels: Set<String> = emptySet(),
+        adaptiveAdjustments: AdaptiveModelAdjustments? = null
     ): Double {
         val baseWeight = baseModelWeight(modelId, leadHours)
         val effective = if (leadHours <= 48 && promotedRegionalModelId != null && modelId == promotedRegionalModelId) {
@@ -209,7 +211,9 @@ internal object WeatherConsensus {
         } else {
             baseWeight
         }
-        return if (modelId in coastalDampedModels) effective * 0.5 else effective
+        val coastalAdjusted = if (modelId in coastalDampedModels) effective * 0.5 else effective
+        val multiplier = adaptiveAdjustments?.weightMultipliers?.get(modelId) ?: 1.0
+        return coastalAdjusted * multiplier
     }
 
     private fun baseModelWeight(modelId: String, leadHours: Int): Double {
@@ -284,12 +288,21 @@ internal object WeatherConsensus {
         modelTemps: Map<String, Double>,
         leadHours: Int,
         promotedRegionalModelId: String? = null,
-        coastalDampedModels: Set<String> = emptySet()
+        coastalDampedModels: Set<String> = emptySet(),
+        adaptiveAdjustments: AdaptiveModelAdjustments? = null
     ): Double? {
+        val biasMap = adaptiveAdjustments?.tempBiasC
         val omConsensus = if (modelTemps.isNotEmpty()) {
             weightedAverageWithOutlierGuard(
                 modelTemps.entries.map { (id, v) ->
-                    v to modelWeight(id, leadHours, promotedRegionalModelId, coastalDampedModels)
+                    val adjusted = v + (biasMap?.get(id) ?: 0.0)
+                    adjusted to modelWeight(
+                        modelId = id,
+                        leadHours = leadHours,
+                        promotedRegionalModelId = promotedRegionalModelId,
+                        coastalDampedModels = coastalDampedModels,
+                        adaptiveAdjustments = adaptiveAdjustments
+                    )
                 }
             )
         } else {
